@@ -19,6 +19,10 @@ Queste regole devono essere rispettate da tutti i moduli:
 
 Il sistema utilizza il formato europeo per la rappresentazione dei numeri lato utente.
 
+La regola vale anche per gli export Excel, sia nei riepiloghi sia nei fogli
+di dettaglio. Applicarla solo alle misure in uscita, senza modificare
+identificativi, precisione dei valori o separatori delle migliaia.
+
 Separatore decimale:
 
 ```plaintext id="bq3k7n"

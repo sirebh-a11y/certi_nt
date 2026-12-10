@@ -4,6 +4,7 @@ from xml.etree import ElementTree
 
 from app.modules.supplier_kpi.service import (
     MAX_EXCEL_COLUMN_WIDTH,
+    _format_export_measure,
     _sheet_xml,
     _supplier_detail_rows,
 )
@@ -13,6 +14,37 @@ SPREADSHEET_NAMESPACE = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2
 
 
 class SupplierKpiXlsxFormatTest(unittest.TestCase):
+    def test_measure_format_keeps_precision_and_preserves_unrecognized_text(self):
+        examples = (
+            (None, "-"),
+            ("   ", "-"),
+            ("-", "-"),
+            (0, "0"),
+            ("0.000", "0,000"),
+            ("0,00270", "0,00270"),
+            ("<= 0.0010", "<= 0,0010"),
+            ("≥ -.005", "≥ -0,005"),
+            ("1.25E-3", "1,25E-3"),
+            ("0.08 %", "0,08 %"),
+            ("1.250,50", "1.250,50"),
+            ("1,250.50", "1,250.50"),
+            ("0.1.2", "0.1.2"),
+            ("N/D (rif. 1.2)", "N/D (rif. 1.2)"),
+        )
+        for value, expected in examples:
+            with self.subTest(value=value):
+                result = _format_export_measure(value)
+                self.assertEqual(result, expected)
+                self.assertEqual(_format_export_measure(result), expected)
+
+    def test_export_preserves_legacy_weight_grouping_but_not_chemistry_decimals(self):
+        self.assertEqual(_format_export_measure("6.958", weight=True), "6.958")
+        self.assertEqual(_format_export_measure("6.958"), "6,958")
+        self.assertEqual(_format_export_measure("0.125", weight=True), "0.125")
+        self.assertEqual(_format_export_measure("0.25", weight=True), "0,25")
+        self.assertEqual(_format_export_measure("1250.20", weight=True), "1250,20")
+        self.assertEqual(_format_export_measure("1.234.567", weight=True), "1.234.567")
+
     def test_mechanical_properties_have_requested_order_and_values(self):
         supplier = SimpleNamespace(id=1, ragione_sociale="Fornitore Test")
         row = SimpleNamespace(

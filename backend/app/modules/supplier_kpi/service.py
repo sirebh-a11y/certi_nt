@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from calendar import monthrange
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -55,6 +56,11 @@ DEFAULT_EXCEL_ROW_HEIGHT = 15.0
 MAX_EXCEL_ROW_HEIGHT = 409.0
 PENDING_PROPERTIES = "Da valutare – proprietà da completare"
 PENDING_JUDGMENT = "Da valutare"
+
+_POINT_DECIMAL = re.compile(
+    r"(?P<prefix>(?:[<>]=?|[≤≥≈])?\s*[+-]?)(?P<whole>[0-9]*)\.(?P<fraction>[0-9]+)"
+    r"(?P<suffix>(?:[eE][+-]?[0-9]+)?(?:\s*%)?)"
+)
 
 CHEMISTRY_EXPORT_FIELDS = [
     ("Si", ("si",)),
@@ -418,11 +424,11 @@ def _supplier_detail_rows(
             _format_date(row.qualita_data_accettazione),
             _supplier_name(row),
             _clean_cell(row.lega_base or row.lega_designazione),
-            _clean_cell(row.diametro),
+            _format_export_measure(row.diametro),
             _clean_cell(row.cdq),
             _clean_cell(row.colata),
             _clean_cell(row.ddt),
-            _clean_cell(row.peso),
+            _format_export_measure(row.peso, weight=True),
             _clean_cell(row.ordine),
             _format_date(row.qualita_data_richiesta),
             _quality_control_type_label(row.qualita_tipo_controllo),
@@ -470,7 +476,7 @@ def _read_value(row: AcquisitionRow, block: str, aliases: tuple[str, ...], *, co
         if confirmed_only and value.stato != "confermato":
             continue
         if _field_key(value.blocco) == _field_key(block) and _field_key(value.campo) in alias_keys:
-            return _clean_cell(value.valore_finale or value.valore_standardizzato or value.valore_grezzo)
+            return _format_export_measure(value.valore_finale or value.valore_standardizzato or value.valore_grezzo)
     return "-"
 
 
@@ -491,6 +497,20 @@ def _clean_cell(value: object | None) -> str:
         return "-"
     text = str(value).strip()
     return text if text else "-"
+
+
+def _format_export_measure(value: object | None, *, weight: bool = False) -> str:
+    """Apply the system decimal-comma convention to KPI measures, not to arbitrary text."""
+    text = _clean_cell(value)
+    match = _POINT_DECIMAL.fullmatch(text)
+    if match is None:
+        return text
+    prefix, whole, fraction, suffix = match.groups()
+    if weight and not suffix and prefix in {"", "+", "-"} and len(fraction) == 3:
+        # KPI weight totals already interpret these legacy values as grouped
+        # kilograms (e.g. 6.958 -> 6958). Do not reinterpret them in the display.
+        return text
+    return f"{prefix}{whole or '0'},{fraction}{suffix}"
 
 
 def _quality_label(value: str | None) -> str:

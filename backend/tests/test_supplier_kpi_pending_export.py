@@ -80,6 +80,67 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         self.db.commit()
         return _sheets(build_supplier_kpi_xlsx(self.db, year=2026, **params))
 
+    def test_workbook_uses_decimal_commas_in_detail_without_changing_kpi_or_source_text(self):
+        closed = self.lot(1)
+        closed.validata_finale = True
+        closed.qualita_valutazione = "accettato"
+        closed.peso = "1250.20"
+        closed.diametro = "150.5"
+        closed.cdq = "95131.33"
+        closed.colata = "00.012"
+        closed.ddt = "2026.01"
+        closed.ordine = "02.030"
+        closed.qualita_note = "Rif. 1.2"
+        closed.qualita_numero_colli = 0
+        final = _value("chimica", "Fe", "0.08")
+        final.valore_standardizzato = "0.085"
+        final.valore_finale = "0.0900"
+        standardized = _value("chimica", "Pb", "0.03")
+        standardized.valore_standardizzato = "0.0027"
+        closed.values.extend([
+            final, standardized, _value("chimica", "Ti", "<0.001"),
+            _value("proprieta", "Rp0.2", "378.3"),
+            _value("proprieta", "Rp0.2/Rm", "0,67"),
+        ])
+        pending = self.lot(2, self.metalba)
+        pending.peso = "6.958"
+        pending.qualita_data_accettazione = None
+        pending.values.extend([
+            _value("chimica", "Fe", "0.0700"),
+            _value("proprieta", "HB", "90.5"),
+            _value("proprieta", "Rm", "310.5", "proposto"),
+        ])
+        self.db.commit()
+        before = build_supplier_kpi_summary(self.db, year=2026, month=11)
+        self.assertEqual(before.totals.lotti_totali, 1)
+        self.assertEqual(before.totals.tonnellate, 1.250)
+        self.assertEqual(before.totals.tempo_medio_controllo_giorni, 0)
+
+        sheets = self.export(month=11)
+        [lot] = _detail(sheets["Leichtmetall"])
+        self.assertEqual(
+            {name: lot[name] for name in ("Ø", "Peso Kg", "Si", "Fe", "Pb", "Ti", "Rp0,2", "Rp0,2/Rm", "Zn")},
+            {"Ø": "150,5", "Peso Kg": "1250,20", "Si": "0,22", "Fe": "0,0900", "Pb": "0,0027",
+             "Ti": "<0,001", "Rp0,2": "378,3", "Rp0,2/Rm": "0,67", "Zn": "-"},
+        )
+        self.assertEqual(
+            [lot[name] for name in ("CDQ", "Colata", "DDT", "Vs. ODV", "Note", "N° colli", "Tempo controllo giorni")],
+            ["95131.33", "00.012", "2026.01", "02.030", "Rif. 1.2", "0", "0"],
+        )
+        [open_lot] = _detail(sheets["Metalba"])
+        self.assertEqual(
+            [open_lot[name] for name in ("Peso Kg", "Fe", "HB", "Rm", "Tempo controllo giorni")],
+            ["6.958", "0,0700", "90,5", "-", ""],
+        )
+        self.assertEqual(sheets["Sintesi periodo"][3], ["Tonnellate", "1,250"])
+        self.assertEqual(sheets["Sintesi periodo"][-1][1], "0,00")
+        self.assertEqual(sheets["Fornitori"][1][1], "1,250")
+        self.assertEqual(sheets["Mesi"][1][-1], "1,250")
+        after = build_supplier_kpi_summary(self.db, year=2026, month=11)
+        self.assertEqual(after.model_dump(exclude={"generated_at"}), before.model_dump(exclude={"generated_at"}))
+        self.assertEqual((closed.peso, closed.diametro, final.valore_finale, standardized.valore_standardizzato),
+                         ("1250.20", "150.5", "0.0900", "0.0027"))
+
     def test_pending_only_then_confirm_properties_then_finalize(self):
         lot = self.lot(309)
         self.lot(337)
