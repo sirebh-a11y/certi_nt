@@ -10,6 +10,8 @@ import re
 
 from fastapi import HTTPException
 
+from .ddt_packing import positive_index
+
 
 class MetalbaPackingReviewRequired(HTTPException):
     def __init__(self, reason: str, *, pages=(), package_id=None):
@@ -131,8 +133,7 @@ def reconstruct_rows(
         raise MetalbaPackingReviewRequired("Righe materiale assenti o non valide.")
     if expected_pages is not None:
         seen = payload.get("pages_read")
-        if (not isinstance(seen, list) or any(type(p) is not int for p in seen)
-                or set(seen) != expected_pages):
+        if not isinstance(seen, list) or {positive_index(p) for p in seen} != expected_pages:
             raise MetalbaPackingReviewRequired("La risposta non copre tutte le pagine del DDT.")
         if type(payload.get("packing_list_present")) is not bool:
             raise MetalbaPackingReviewRequired("Manca la verifica della lista imballi.")
@@ -151,8 +152,8 @@ def reconstruct_rows(
 
     material = {}
     for ordinal, row in enumerate(rows, 1):
-        index = row.get("row_index", ordinal)
-        if type(index) is not int or index < 1 or index in material:
+        index = positive_index(row.get("row_index", ordinal))
+        if index is None or index in material:
             raise MetalbaPackingReviewRequired("Riferimenti alle righe materiale ambigui.")
         material[index] = row
     packages = payload.get("packages")
@@ -167,14 +168,15 @@ def reconstruct_rows(
         index = pack.get("material_row_index")
         if index is None and len(material) == 1:
             index = next(iter(material))
-        if type(index) is not int or index not in material:
+        index = positive_index(index)
+        if index not in material:
             raise MetalbaPackingReviewRequired("Un collo non è riconducibile a una riga materiale precisa.")
         _check_package_material(pack, material[index])
         cast = cast_token(pack.get("colata_raw"))
         weight = number(pack.get("net_weight_raw"))
         pieces = _integer(pack.get("pieces_raw"))
-        page = pack.get("page_number")
-        location = pack.get("packing_row_index")
+        page = positive_index(pack.get("page_number"))
+        location = positive_index(pack.get("packing_row_index"))
         package_id = token(pack.get("package_id_raw"))
         safe_id = package_id if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", package_id or "") else None
         where = safe_id or (f"riga {location}" if type(location) is int else "senza ID")
@@ -187,11 +189,14 @@ def reconstruct_rows(
             raise MetalbaPackingReviewRequired(
                 f"Collo {where}: verificare {' e '.join(bad_fields)} nella relativa colonna stampata.",
                 pages=[page], package_id=safe_id)
-        if type(page) is not int or page < 1 or (expected_pages is not None and page not in expected_pages):
+        if page is None or (expected_pages is not None and page not in expected_pages):
             raise MetalbaPackingReviewRequired("Pagina di provenienza di un collo mancante o non valida.")
+        # OCR comparison and retry zooms use integer page numbers. Preserve
+        # the original response and do not change the printed package ID.
+        pack = {**pack, "page_number": page}
         if package_id:
             identity = ("id", package_id.upper().replace(" ", ""))
-        elif type(location) is int and location > 0:
+        elif location is not None:
             identity = ("position", page, location)
         else:
             raise MetalbaPackingReviewRequired("Un collo non ha identificativo né posizione verificabile nella pagina.")

@@ -7,6 +7,8 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from .ddt_packing import positive_index
+
 
 class DocumentTypeReviewRequired(HTTPException):
     def __init__(self, reason: str, *, check: dict[str, Any] | None = None):
@@ -80,10 +82,11 @@ def validate_document_type_response(response: Any, *, assigned: str, page_number
     for item in evidence:
         if (
             not isinstance(item, dict) or set(item) != {"page_number", "quote"}
-            or type(item["page_number"]) is not int or item["page_number"] not in page_numbers
+            or positive_index(item["page_number"]) not in page_numbers
             or not isinstance(item["quote"], str) or not 1 <= len(item["quote"].strip()) <= 500
         ):
             raise DocumentTypeReviewRequired("citazione o pagina del controllo non valida.")
+        item["page_number"] = positive_index(item["page_number"])
     if detected != assigned:
         raise DocumentTypeReviewRequired(
             f"assegnato {assigned}, rilevato {detected}. Nessun dato applicato.", check=check,

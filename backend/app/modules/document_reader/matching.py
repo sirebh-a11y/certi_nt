@@ -8,6 +8,7 @@ from PIL import Image
 
 from app.core.config import settings
 from app.modules.acquisition.models import AcquisitionRow, DocumentPage
+from app.modules.document_reader import bozen_fields
 
 
 def _string_or_none(value: str | int | None) -> str | None:
@@ -124,7 +125,7 @@ def extract_supplier_match_fields(
         "metalba": lambda current_lines, current_type: _extract_metalba_match_fields(current_lines, document_type=current_type),
         "aww": lambda current_lines, current_type: _extract_aww_match_fields(current_lines, document_type=current_type),
         "aluminium_bozen": lambda current_lines, current_type: {
-            "article": _extract_code_pattern(current_lines, r"\b14BT[0-9A-Z-]+\b"),
+            "article": _extract_code_pattern(current_lines, bozen_fields.TEXT_ARTICLE_PATTERN),
             "profile_code": _extract_aluminium_bozen_profile_code(current_lines),
             "customer_order_normalized": _extract_aluminium_bozen_customer_order(current_lines, document_type=current_type),
         },
@@ -906,7 +907,7 @@ def _detect_aluminium_bozen_certificate_core_matches(
                 matches["numero_certificato_certificato"] = _build_match(page.id, certificate_number[0], certificate_number[1])
 
         if "articolo_certificato" not in matches:
-            article = _extract_value_near_anchor(lines, ("article",), pattern=r"\b14BT[0-9A-Z-]+\b")
+            article = _extract_value_near_anchor(lines, ("article",), pattern=bozen_fields.TEXT_ARTICLE_PATTERN)
             if article is not None:
                 matches["articolo_certificato"] = _build_match(page.id, f"ARTICLE | {article}", article)
 
@@ -1901,7 +1902,7 @@ def _extract_aluminium_bozen_certificate_alloy(
         window = [line, *normalized_lines[index + 1 : min(index + 12, len(normalized_lines))]]
         raw_window = [lines[index], *lines[index + 1 : min(index + 12, len(lines))]]
         for offset, candidate in enumerate(window):
-            match = re.search(r"\b([1-9][0-9]{3}[A-Z]{0,3})\s+(HF\s*/\s*F|H\s*/\s*F|G\s*/\s*F|GF|HF|F|T\d+[A-Z0-9/-]*)\b", candidate)
+            match = re.search(bozen_fields.CERTIFICATE_ALLOY_PATTERN, bozen_fields.normalize_g_state(candidate))
             if match is not None:
                 value = f"{match.group(1)} {match.group(2).replace(' / ', ' ').replace('/', ' ')}"
                 value = re.sub(r"\s+", " ", value).strip()

@@ -64,6 +64,26 @@ def formatted(value: Decimal) -> str:
     return str(int(value)) if value % 1 == 0 else format(value, "f").rstrip("0").rstrip(".")
 
 
+def positive_index(value: object) -> int | None:
+    """AI can quote page/row numbers and counts. Never coerce IDs or weights."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}", value.strip()):
+        value = int(value.strip())
+    return value if type(value) is int and value > 0 else None
+
+
+def _component_identity(part: dict):
+    page = positive_index(part.get("page_number"))
+    if page is None:
+        raise DdtPackingReviewRequired("Pagina del dettaglio peso non valida.")
+    identifier = str(part.get("package_id_raw") or "").strip().upper()
+    if identifier:
+        return ("id", identifier)
+    location = positive_index(part.get("physical_row_index"))
+    if location is None:
+        raise DdtPackingReviewRequired("Dettaglio senza identificativo né posizione nella pagina.")
+    return ("position", page, location)
+
+
 def component_total(rows: list[dict]) -> str | None:
     """New AI contract: components are physical rows, never summary totals.
 
@@ -79,13 +99,7 @@ def component_total(rows: list[dict]) -> str | None:
         for part in row["weight_components"]:
             if not isinstance(part, dict):
                 raise DdtPackingReviewRequired("Dettaglio peso non valido.")
-            identifier = str(part.get("package_id_raw") or "").strip().upper()
-            page, location = part.get("page_number"), part.get("physical_row_index")
-            if type(page) is not int or page < 1:
-                raise DdtPackingReviewRequired("Pagina del dettaglio peso non valida.")
-            identity = ("id", identifier) if identifier else ("position", page, location)
-            if not identifier and (type(location) is not int or location < 1):
-                raise DdtPackingReviewRequired("Dettaglio senza identificativo né posizione nella pagina.")
+            identity = _component_identity(part)
             number = weight(part.get("net_weight_raw"))
             if number is None or number <= 0:
                 raise DdtPackingReviewRequired("Peso netto del dettaglio mancante o non valido.")
@@ -104,8 +118,7 @@ def validate_reading_contract(text: str, expected_pages: set[int]) -> None:
     except (TypeError, ValueError):
         raise DdtPackingReviewRequired("Risposta di lettura non valida.") from None
     pages = data.get("pages_read") if isinstance(data, dict) else None
-    if (not isinstance(pages, list) or any(type(p) is not int for p in pages)
-            or set(pages) != expected_pages):
+    if not isinstance(pages, list) or {positive_index(p) for p in pages} != expected_pages:
         raise DdtPackingReviewRequired("La risposta non copre tutte le pagine del documento.")
     rows = data.get("rows")
     if not isinstance(rows, list) or not rows or any(not isinstance(row, dict) for row in rows):
@@ -119,10 +132,9 @@ def validate_reading_contract(text: str, expected_pages: set[int]) -> None:
             "diameter_raw", "purchase_number_raw", "customer_order_raw", "article_number_raw",
         ))
         for part in row["weight_components"]:
-            if not isinstance(part, dict) or part.get("page_number") not in expected_pages:
+            if not isinstance(part, dict) or positive_index(part.get("page_number")) not in expected_pages:
                 raise DdtPackingReviewRequired("Un dettaglio peso proviene da una pagina non disponibile.")
-            identifier = str(part.get("package_id_raw") or "").strip().upper()
-            identity = ("id", identifier) if identifier else ("position", part.get("page_number"), part.get("physical_row_index"))
+            identity = _component_identity(part)
             if identity in owners and owners[identity] != group:
                 raise DdtPackingReviewRequired("Lo stesso collo/sottoriga è attribuito a gruppi materiale diversi.")
             owners[identity] = group

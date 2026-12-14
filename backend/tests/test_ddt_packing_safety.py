@@ -117,6 +117,33 @@ class DdtPackingChecksTest(unittest.TestCase):
         with self.assertRaises(DdtPackingReviewRequired):
             validate_reading_contract(json.dumps(p), {1})
 
+    def test_quoted_positions_have_one_identity_for_totals_and_ownership(self):
+        a = dict(page_number="1", physical_row_index=" 02 ", net_weight_raw="400")
+        b = dict(page_number=1, physical_row_index=2, net_weight_raw="400")
+        rows = [dict(batch_raw="A", weight_components=[part]) for part in (a, b)]
+        data = dict(pages_read=["1"], rows=rows, document_net_weight_raw="400")
+        validate_reading_contract(json.dumps(data), {1})
+        self.assertEqual(component_total(rows), "400")
+        rows[1]["batch_raw"] = "B"
+        with self.assertRaises(DdtPackingReviewRequired):
+            validate_reading_contract(json.dumps(data), {1})
+        # A package number is an identifier, not an index: leading zeros count.
+        a["package_id_raw"], b["package_id_raw"] = "01", "1"
+        data["document_net_weight_raw"] = "800"
+        validate_reading_contract(json.dumps(data), {1})
+        self.assertEqual(component_total(rows), "800")
+
+    def test_quoted_positions_reject_non_integers_and_missing_pages(self):
+        for bad in (True, 1.0, "0", "-1", "1.0", "1 0", "p1", None, [], {}, "1" * 5000):
+            part = dict(page_number=1, physical_row_index=1, net_weight_raw="400")
+            for key in ("page_number", "physical_row_index"):
+                with self.subTest(key=key, bad=bad), self.assertRaises(DdtPackingReviewRequired):
+                    component_total([dict(weight_components=[{**part, key: bad}])])
+            with self.assertRaises(DdtPackingReviewRequired):
+                validate_reading_contract(json.dumps(dict(pages_read=[bad], rows=[dict(weight_components=[part])])), {1})
+        with self.assertRaises(DdtPackingReviewRequired):
+            validate_reading_contract(json.dumps(dict(pages_read=["1"], rows=[dict(weight_components=parts("1"))])), {1, 2})
+
     def test_semantic_retry_is_bounded_and_not_worker_retryable(self):
         calls = []
         def _extract_neuman_fake(db, **kwargs):

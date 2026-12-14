@@ -152,6 +152,11 @@ Ordine reale di lettura:
 
 * Nuovi DDT automatici: una riga per gruppo della packing list, non per lunghezza e non per solo numero certificato.
 * Tenere distinti posizione ordine fornitore, ordine cliente, articolo/profilo, lega, diametro, colata e certificato.
+* Per sommare più colli servono posizione AB, certificato, colata, lega, diametro e almeno uno tra
+  ordine cliente riconosciuto, articolo interno e codice cliente. Un campo mancante non equivale a un
+  campo diverso: non unire intestazioni ambigue o codici non riconosciuti tra loro discordanti.
+* Per i nuovi gruppi, anche se DDT e certificato arrivano insieme, il solo numero certificato non
+  supera una discordanza di peso, colata, lega, diametro, ordine o codici riconosciuti.
 * Sommare i netti dei colli fisici del gruppo anche nelle continuazioni; contare una sola volta lo stesso numero collo,
   ma due volte due colli distinti di uguale peso. Non aggiungere pesi di pagina 1, subtotali o lordo.
 * Verificare netto totale e numero dei colli quando stampati. Senza packing, usare solo una posizione commerciale
@@ -279,7 +284,7 @@ Se il peso o la riga vanno ricostruiti:
 * `relazione spaziale con altri campi`: vicina a colata e descrizione articolo
 * `ancore testuali`: `Alloy and physical status`, `Lega stato fisico`
 * `vicinanza ad altri campi`: `CAST Nr.`, descrizione articolo, cod. cliente
-* `varianti di scrittura`: `6082/F`, `6082HF/F`, `2014/F`, `2014 G/F`, `7075 F`
+* `varianti di scrittura`: `6082/F`, `6082HF/F`, `2014/F`, `2014 G/F` (= `2014 G F`, distinto da `2014 F`), `7075 F`
 * `tipo valore`: `documentale puro`
 * `unita implicita`: `nessuna`
 * `strumento di lettura migliore`: `ocr / tabellare`
@@ -379,7 +384,7 @@ Se il peso o la riga vanno ricostruiti:
 * `relazione spaziale con altri campi`: vicino a descrizione `BARRA TONDA`, dimensione e codice cliente
 * `ancore testuali`: `Articolo`
 * `vicinanza ad altri campi`: codice cliente/materiale, lega, descrizione
-* `varianti di scrittura`: `14BT185-B21`, `14BT147-B03`, `14BT182-B04`
+* `varianti di scrittura`: `14BT185-B21`, `14BT147-B03`, `14BT182-B04`, `BT276-B01` (senza prefisso numerico)
 * `tipo valore`: `codice`
 * `unita implicita`: `nessuna`
 * `strumento di lettura migliore`: `ocr / regex / tabellare`
@@ -591,3 +596,11 @@ con numero certificato, colata, lega, diametro, peso e articolo concordanti,
 senza un altro abbinamento possibile. Un ordine diverso o due date diverse
 non coincidono. Restano efficaci i blocchi manuali. Nessun punteggio in più,
 nuova chiamata IA, ricalcolo dello storico o modifica ai pesi.
+
+### Collaudo locale 14/12/2026 — DDT 1750
+
+Due pagine mascherate, una lettura GPT-5.5 senza cambiare prompt. La stessa risposta
+respinta dal precedente controllo sul gruppo ora produce 18 colli / 12.367 kg:
+160380 = 2.544 kg, 160908 = 8.305 kg, 171112 = 1.518 kg. Verificati arrivo simultaneo,
+DDT prima, certificati prima, sequenza mista e rilettura senza duplicati. Un eventuale
+`BI276-B01` non viene trasformato in `BT276-B01`. Conservare l'evidenza originale.

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from app.startup import bootstrap  # register ORM models
 from app.modules.acquisition import service as s
 from app.modules.acquisition.models import AcquisitionRow, Document, DocumentPage
+from app.modules.document_reader import matching, service as reader
 import test_ddt_packing_safety as safety
 
 
@@ -25,6 +26,68 @@ def parse(rows, **extra):
 
 
 class BozenPackingTests(unittest.TestCase):
+    def test_short_article_recognized_in_either_column_and_on_certificate(self):
+        for article, profile in (("BT276-B01", "A622760"), ("A622760", "BT276-B01")):
+            c, = parse([row(article_code_raw=article, profile_code_raw=profile)])
+            self.assertEqual((c.article_code, c.profile_code), ("BT276-B01", "A622760"))
+        for code, expected in (("BT276-B01", "BT276-B01"), ("BI276-B01", None),
+                               ("XBT276-B01", None), ("A622760", None), ("14BT185-B52", "14BT185-B52")):
+            fields = s._sanitize_aluminium_bozen_vision_certificate_fields({"article_code_raw": {"value": code}})
+            self.assertEqual(fields["articolo_certificato"]["value"], expected)
+            self.assertEqual(fields["articolo_certificato"]["evidence"], code)
+        with self.assertRaises(s.DdtPackingReviewRequired):
+            parse([row(article_code_raw="BT276-B01", profile_code_raw="14BT276-B01")])
+
+    def test_g_state_same_on_both_documents_without_losing_g_or_raw_text(self):
+        for raw in ("2014 G/F", "2014 G F", "2014 G / F", "2014 GF"):
+            c, = parse([row(alloy_raw=raw)])
+            fields = s._sanitize_aluminium_bozen_vision_certificate_fields({"alloy_raw": {"value": raw}})
+            self.assertEqual(c.lega, "2014 G F")
+            self.assertEqual(fields["lega_certificato"]["value"], c.lega)
+            self.assertEqual(json.loads(c.ai_row_payload_raw)["alloy_raw"], raw)
+            self.assertEqual(fields["lega_certificato"]["evidence"], raw)
+            self.assertEqual(reader._extract_aluminium_bozen_lega_from_line(raw), c.lega)
+            lines = ["ALLOY", raw]
+            self.assertEqual(matching._extract_aluminium_bozen_certificate_alloy(lines, lines)[1], c.lega)
+        a = row(alloy_raw="2014 G F")
+        b = row(package="02", alloy_raw="2014 G/F")
+        c, = parse([a, b])
+        self.assertEqual(c.peso_netto, "746")
+        b["alloy_raw"] = "2014/F"
+        self.assertEqual([x.lega for x in parse([a, b])], ["2014 G F", "2014 F"])
+
+    def test_optional_code_does_not_veto_unique_groups_or_act_as_wildcard(self):
+        for missing in ("article_code_raw", "profile_code_raw", "customer_order_raw"):
+            a = row(**{missing: None})
+            b = row(package="02", **{missing: None})
+            with self.subTest(missing=missing):
+                c, = parse([a, b], package_count="2")
+                self.assertEqual(c.peso_netto, "746")
+                with self.assertRaises(s.DdtPackingReviewRequired):
+                    parse([a, row(package="02")])
+        for absent in (dict(article_code_raw=None, profile_code_raw=None, customer_order_raw=None),
+                       dict(cast_raw=None), dict(diameter_raw=None), dict(alloy_raw=None),
+                       dict(packing_ref_raw=None), dict(certificate_no_raw="10204")):
+            with self.subTest(absent=absent), self.assertRaises(s.DdtPackingReviewRequired):
+                parse([row(**absent), row(package="02", **absent)])
+
+    def test_unrecognized_different_codes_cannot_silently_merge_weights(self):
+        for field in ("profile_code_raw", "customer_order_raw"):
+            with self.subTest(field=field), self.assertRaises(s.DdtPackingReviewRequired):
+                parse([row(**{field: "UNKNOWN-A"}), row(package="02", **{field: "UNKNOWN-B"})])
+
+    def test_quoted_pages_and_count_can_never_override_physical_total(self):
+        a = row()
+        a["weight_components"][0]["page_number"] = "2"
+        data = dict(ddt_number_raw="1750", pages_read=["1", "2"], rows=[a], package_count="1")
+        for count in ("1", "2", True, "1.0", "1a"):
+            data["package_count"] = count
+            if count == "1":
+                s.read_bozen_packing_groups(json.dumps(data), {1, 2}, s._bozen_customer_order)
+            else:
+                with self.subTest(count=count), self.assertRaises(s.DdtPackingReviewRequired):
+                    s.read_bozen_packing_groups(json.dumps(data), {1, 2}, s._bozen_customer_order)
+
     def test_1612_split_lengths_continuation_and_swapped_code_labels(self):
         a = row()
         b = row(package="02", net="1,716", customer_order_raw="2026-10-01 311",
@@ -140,6 +203,75 @@ class BozenFlowTests(unittest.TestCase):
 
     def test_interleaved_same_run(self):
         self.check_order(1)
+
+    def test_same_run_does_not_override_real_conflicts_with_a_high_score(self):
+        with patch.object(s, "_ensure_document_page_images", return_value=self.fx.ddt), \
+             patch.object(s, "_extract_supplier_ddt_row_groups_with_vision", return_value=self.cs):
+            rows, _ = self.fx.ensure()
+        target = next(r for r in rows if r.cdq == "159629")
+        doc = self.docs[1]
+        original = self.cache[doc.id]
+        for field, value in (("numero_certificato_certificato", "159630"), ("colata_certificato", "926299A4"),
+                             ("peso_certificato", "999"), ("lega_certificato", "7075 F"),
+                             ("diametro_certificato", "115"), ("article", "BT276-B01"), ("profile_code", "A622760")):
+            data = copy.deepcopy(original)
+            data["supplier_fields" if field in ("article", "profile_code") else "match_values"][field] = value
+            with self.subTest(field=field):
+                self.assertFalse(s._auto_propose_certificate_match(self.db, row=target, certificate_documents=[doc],
+                                 actor_id=1, certificate_ai_cache={doc.id: data}, ai_only_mode=True))
+        # A missing article is not a contradiction. Both otherwise identical
+        # certificates are offered, in the opposite order to the DDT rows.
+        original["supplier_fields"]["article"] = None
+        self.assertTrue(s._auto_propose_certificate_match(self.db, row=target, certificate_documents=self.docs,
+                        actor_id=1, certificate_ai_cache=self.cache, ai_only_mode=True))
+        self.assertEqual(target.document_certificato_id, doc.id)
+
+    def test_1750_three_groups_from_eighteen_packages(self):
+        # Certificate read independently: BI is not assumed to be BT. The
+        # other anchors are sufficient even without that certificate field.
+        cases = [
+            ("160380", "926321A6", "276", "6082 F", "BT276-B01", "A622760", "2026-10-23 344",
+             [848] * 3, "2544"),
+            ("160908", "926324A3", "130", "6082 F", "14BT185-B52", "A62130020", "2026-11-06 361",
+             [596] * 2 + [795] * 7 + [397, 795, 356], "8305"),
+            ("171112", "926295A2", "274", "2014 G F", "14BT344-B01", "A212740", "2026-11-16 381",
+             [667, 567, 284], "1518"),
+        ]
+        groups, self.docs, self.cache = [], [], {}
+        for i, (cdq, heat, diameter, alloy, article, profile, order, weights, total) in enumerate(cases):
+            groups.append(row(cert=cdq, packing_ref_raw=f"26117{i}.1", cast_raw=heat, diameter_raw=diameter,
+                              alloy_raw=alloy, article_code_raw=article, profile_code_raw=profile,
+                              customer_order_raw=order, weight_components=[
+                                  dict(package_id_raw=f"{i}-{j}", page_number=2, net_weight_raw=str(weight))
+                                  for j, weight in enumerate(weights)]))
+            doc = Document(tipo_documento="certificato", nome_file_originale=cdq+".pdf", storage_key=cdq+".pdf",
+                           fornitore_id=self.fx.ddt.fornitore_id)
+            self.db.add(doc)
+            self.db.flush()
+            self.db.add(DocumentPage(document_id=doc.id, numero_pagina=1, testo_estratto=""))
+            self.docs.append(doc)
+            cert = dict(certificate_number_raw=cdq, cast_raw=heat, diameter_raw=diameter, alloy_raw=alloy,
+                        article_code_raw="BI276-B01" if i == 0 else article, profile_customer_description_raw=profile,
+                        customer_order_raw=order, net_weight_raw=total)
+            fields = s._sanitize_aluminium_bozen_vision_certificate_fields({k: {"value": v} for k, v in cert.items()})
+            values = {k: v["value"] for k, v in fields.items()}
+            self.cache[doc.id] = dict(core_fields=fields, match_values=values, supplier_fields=dict(
+                article=values["articolo_certificato"], profile_code=values["codice_cliente_certificato"],
+                customer_order_normalized=values["ordine_cliente_certificato"]))
+        self.db.commit()
+        payload = json.dumps(dict(ddt_number_raw="1750", pages_read=[1, 2], package_count=18,
+                                  document_net_weight_raw="12,367", rows=groups))
+        no, raw, _ = s.read_bozen_packing_groups(payload, {1, 2}, s._bozen_customer_order)
+        candidates = s._sanitize_aluminium_bozen_ai_row_groups(ddt_number_raw=no, raw_rows=raw, ai_document_payload_raw=payload)
+        with patch.object(s, "_ensure_document_page_images", return_value=self.fx.ddt), \
+             patch.object(s, "_extract_supplier_ddt_row_groups_with_vision", return_value=candidates) as read:
+            self.certs(self.docs[:1])
+            self.fx.ensure()
+            self.certs(self.docs[1:])
+            rows, new = self.fx.ensure()
+        self.assertEqual((len(rows), new, read.call_count, self.db.query(AcquisitionRow).count()), (3, 0, 1, 3))
+        self.assertEqual({r.cdq: (r.document_certificato_id, r.peso) for r in rows},
+                         {case[0]: (doc.id, case[-1]) for case, doc in zip(cases, self.docs, strict=True)})
 
     def order_flow(self, *, ddt_orders=("312",), cert_orders=("312-2026-10-01",),
                    certificate_first=False, expected=1, current_run=True, detach=False, cert_fields=None,
@@ -266,6 +398,9 @@ class BozenFlowTests(unittest.TestCase):
             article=c.article_code, profile_code=c.profile_code, customer_order=c.customer_order_no,
             alloy=c.lega, diameter=c.diametro, cast=c.colata, weight=c.peso_netto)
         self.assertIsNone(found)
+        for r in rows:
+            self.assertFalse(s._auto_propose_certificate_match(self.db, row=r, certificate_documents=[self.docs[1]],
+                             actor_id=1, certificate_ai_cache=self.cache, ai_only_mode=True))
 
     def test_old_manifests_keep_the_old_identity(self):
         legacy = self.cs[0].model_copy(update={"ai_row_payload_raw": '{"certificate_no_raw":"159629"}'})

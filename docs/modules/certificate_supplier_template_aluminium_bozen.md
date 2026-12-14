@@ -151,7 +151,7 @@ Ordine reale di lettura:
 ### 6.1 Campi Forti Osservati
 
 * `CERT.NO.` <-> `Cert. N°` nel packing list DDT
-* `ARTICLE` <-> articolo interno `14BT...`
+* `ARTICLE` <-> articolo interno `14BT...` oppure `BT...` senza prefisso numerico
 * `CUSTOMER'S SECTION DESC.` <-> codice cliente/materiale + descrizione
 * `ALLOY & Phys.State` <-> lega/stato del DDT
 * `CAST BATCH Nr` <-> `CAST Nr.` / `COD. COLATA` del DDT
@@ -230,7 +230,8 @@ Quindi:
 * `pagina/blocco principale`: pagina 1, header tecnico
 * `posizione precisa osservata`: riga `ARTICLE`
 * `ancore testuali`: `ARTICLE`, `PROFIL`
-* `varianti di scrittura`: `14BT147-B03`, `14BT182-B04`, `14BT185-B21`
+* `varianti di scrittura`: `14BT147-B03`, `14BT182-B04`, `14BT185-B21`, `BT276-B01`
+* `nota runtime`: non inventare il prefisso e non correggere automaticamente `BI` in `BT`.
 * `tipo valore`: `codice`
 * `strumento di lettura migliore`: `ocr / regex`
 * `contesto minimo necessario`: `blocco`
@@ -294,7 +295,7 @@ Quindi:
 * `pagina/blocco principale`: pagina 1, header tecnico
 * `posizione precisa osservata`: riga `ALLOY & Phys.State`
 * `ancore testuali`: `ALLOY & Phys.State`
-* `varianti di scrittura`: `6082 F`, `7075 F`
+* `varianti di scrittura`: `6082 F`, `7075 F`, `2014 G/F` e `2014 G F` (conservare la G)
 * `tipo valore`: `documentale puro`
 * `strumento di lettura migliore`: `ocr`
 * `contesto minimo necessario`: `blocco`

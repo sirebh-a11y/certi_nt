@@ -4,6 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 import re
 
+from .ddt_packing import positive_index
 from .metalba_packing import MetalbaPackingReviewRequired, cast_token, number
 
 # Match only the printed tail of a TK line: net, gross, pieces, cast. Text/handwriting
@@ -83,9 +84,9 @@ def remember_first_fields(packages, printed, first_disputes):
     """
     observed = {}
     for p in packages if isinstance(packages, list) else ():
-        if not isinstance(p, dict) or type(p.get("page_number")) is not int:
+        if not isinstance(p, dict) or (page := positive_index(p.get("page_number"))) is None:
             continue
-        key = (p["page_number"], str(p.get("package_id_raw") or "").strip().upper())
+        key = (page, str(p.get("package_id_raw") or "").strip().upper())
         if key not in printed:
             continue
         for i, value in enumerate((number(p.get("net_weight_raw")), cast_token(p.get("colata_raw")))):

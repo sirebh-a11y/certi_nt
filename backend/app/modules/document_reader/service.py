@@ -9,6 +9,7 @@ from PIL import Image
 from app.core.config import settings
 from app.modules.acquisition.models import AcquisitionRow, Document
 from app.modules.acquisition.metalba_packing import number as metalba_number, formatted as metalba_formatted
+from app.modules.document_reader import bozen_fields
 from app.modules.document_reader.decision_engine import build_default_decision_rules
 from app.modules.document_reader.registry import resolve_supplier_template, resolve_supplier_template_by_key
 from app.modules.document_reader.schemas import (
@@ -1647,10 +1648,7 @@ def _extract_aluminium_bozen_material_label_from_line(line: str) -> str | None:
 
 
 def _extract_aluminium_bozen_lega_from_line(line: str) -> str | None:
-    match = re.search(r"\b([0-9]{4}[A-Z]*)\s*(?:HF\s*/\s*F|H\s*/\s*F|G\s*/\s*F|GF\b|HF\b|/F\b|F\b)", line)
-    if match is not None:
-        return f"{match.group(1)} F"
-    return None
+    return bozen_fields.ddt_alloy(line)
 
 
 def _extract_aluminium_bozen_lega_from_window(lines: list[str], index: int) -> str | None:

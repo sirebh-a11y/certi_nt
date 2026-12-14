@@ -4,7 +4,9 @@ import re
 from datetime import date
 from decimal import Decimal
 
-from .ddt_packing import DdtPackingReviewRequired, component_total, validate_reading_contract
+from app.modules.document_reader.bozen_fields import ARTICLE_PATTERN, normalize_g_state
+
+from .ddt_packing import DdtPackingReviewRequired, component_total, positive_index, validate_reading_contract
 
 
 def one_order_date_missing(left, right):
@@ -62,12 +64,16 @@ def material_codes(*fields):
     # DDT and certificate can present the two codes in opposite columns.
     codes = " ".join(map(_token, fields))
     result = []
-    for pattern in (r"\b[0-9]{2}[A-Z]{2}[0-9A-Z-]{4,}\b", r"\bA[0-9][0-9A-Z]{4,}\b"):
+    for pattern in (ARTICLE_PATTERN, r"\bA[0-9][0-9A-Z]{4,}\b"):
         found = set(re.findall(pattern, codes))
         if len(found) > 1:
             raise DdtPackingReviewRequired("Codici articolo o profilo Bozen discordanti.")
         result.append(next(iter(found), None))
     return tuple(result)
+
+
+def _printed_codes(row):
+    return sorted(_token(row.get(k)) for k in ("article_code_raw", "profile_code_raw"))
 
 
 def read_groups(text, expected_pages, normalize_order):
@@ -91,14 +97,23 @@ def read_groups(text, expected_pages, normalize_order):
                                          "cast_raw", "alloy_raw", "diameter_raw"))
         if not any((article, profile, heat, cdq)) or not (alloy or diameter):
             raise DdtPackingReviewRequired("Gruppo Bozen senza riferimenti materiale sufficienti.")
-        key = (ref, normalize_order(order), cdq, heat, alloy, diameter, article, profile)
+        normalized_order = normalize_order(order)
+        key = (ref, normalized_order, cdq, heat, normalize_g_state(alloy), diameter, article, profile)
+        # A missing secondary field is not a wildcard. In particular two
+        # unknown article formats must not silently collapse into one group.
+        if key in groups:
+            previous = groups[key][0]
+            if ((not (article and profile) and _printed_codes(row) != _printed_codes(previous))
+                    or (not normalized_order and order != _token(previous.get("customer_order_raw")))):
+                raise DdtPackingReviewRequired("Riferimenti Bozen non riconosciuti e discordanti tra sottorighe.")
         # Do not infer an association for missing fields. A single legible
         # delivery position can survive without a certificate or a packing list.
         parts = row.get("weight_components")
         if not isinstance(parts, list) or not parts:
             raise DdtPackingReviewRequired("Mancano i dettagli dei pesi del gruppo Bozen.")
         if (key in groups or len(parts) > 1) and (
-            not all(key) or not re.fullmatch(r"\d{4,7}[A-Z]?", cdq) or cdq == "10204"
+            not all((ref, heat, alloy, diameter)) or not any((normalized_order, article, profile))
+            or not re.fullmatch(r"\d{4,7}[A-Z]?", cdq) or cdq == "10204"
         ):
             raise DdtPackingReviewRequired("Sottorighe Bozen senza un gruppo packing univoco.")
         groups.setdefault(key, []).append(row)
@@ -106,17 +121,13 @@ def read_groups(text, expected_pages, normalize_order):
         # with the FULL Bozen identity, not the default supplier field names.
         check_rows.append({"material_raw": json.dumps(key), "weight_components": row.get("weight_components")})
         for part in parts:
-            if (not isinstance(part, dict) or type(part.get("page_number")) is not int
-                    or (not _token(part.get("package_id_raw")) and type(part.get("physical_row_index")) is not int)):
+            if not isinstance(part, dict):
                 raise DdtPackingReviewRequired("Posizione di un collo Bozen non valida.")
             ident = _token(part.get("package_id_raw"))
             if ident:
                 owners.add(ident)
             else:
                 unidentified_package = True
-    pages = raw.get("pages_read")
-    if not isinstance(pages, list) or not all(type(p) is int for p in pages):
-        raise DdtPackingReviewRequired("Pagine Bozen non identificate.")
     # An incomplete repeated header may be a continuation, not a new material.
     # If the known fields do not discriminate it, never turn it into a new row.
     keys = list(groups)
@@ -126,7 +137,7 @@ def read_groups(text, expected_pages, normalize_order):
                 raise DdtPackingReviewRequired("Due gruppi Bozen senza riferimenti sufficienti per distinguerli.")
     validate_reading_contract(json.dumps({**raw, "rows": check_rows}), expected_pages)
     count = raw.get("package_count")
-    if count is not None and (type(count) is not int or count <= 0 or unidentified_package or len(owners) != count):
+    if count is not None and (unidentified_package or len(owners) != positive_index(count)):
         raise DdtPackingReviewRequired("I numeri dei colli non concordano con il totale stampato.")
     result = []
     for key, group in groups.items():

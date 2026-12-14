@@ -36,6 +36,15 @@ class TypeContractTest(unittest.TestCase):
         self.assertEqual(self.validate(p), check())
         self.assertEqual(p, original)
 
+    def test_quoted_page_is_still_checked_against_the_actual_document(self):
+        data = check()
+        data["evidence"][0]["page_number"] = "1"
+        self.assertEqual(self.validate({"document_check": data}), check())
+        for value in ("3", "1.0", "1abc", False):
+            data["evidence"][0]["page_number"] = value
+            with self.subTest(value=value), self.assertRaises(DocumentTypeReviewRequired):
+                self.validate({"document_check": data})
+
     def test_wrong_mixed_uncertain_stop_before_extraction(self):
         for kind in ('certificato','misto','incerto'):
             with self.subTest(kind=kind), self.assertRaises(DocumentTypeReviewRequired) as error:

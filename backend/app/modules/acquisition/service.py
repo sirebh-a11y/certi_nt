@@ -205,6 +205,7 @@ from app.modules.acquisition.bozen_packing import (
     identity_suffix as bozen_identity_suffix, read_groups as read_bozen_packing_groups,
     one_order_date_missing as bozen_order_date_missing, same_material_for_undated_order as bozen_order_material_proof,
 )
+from app.modules.document_reader import bozen_fields
 from app.modules.notes.models import AcquisitionRowNoteTemplate, NoteTemplate
 from app.modules.notes.service import serialize_note_template
 from app.modules.standards.models import NormativeStandard
@@ -13732,14 +13733,7 @@ def _sanitize_aluminium_bozen_ai_row_groups(
         if certificate_no is not None and _looks_like_invalid_cdq(certificate_no, certificate_no_raw):
             certificate_no = None
 
-        alloy_value = None
-        if alloy_raw is not None:
-            alloy_match = re.search(
-                r"\b([0-9]{4}[A-Z]*)\s*(?:HF\s*/\s*F|H\s*/\s*F|G\s*/\s*F|GF\b|HF\b|/F\b|F\b)",
-                alloy_raw.upper(),
-            )
-            if alloy_match is not None:
-                alloy_value = f"{alloy_match.group(1)} F"
+        alloy_value = bozen_fields.ddt_alloy(alloy_raw) if alloy_raw else None
 
         diameter_value = _extract_token_from_value_or_evidence(
             diameter_raw,
@@ -13750,7 +13744,7 @@ def _sanitize_aluminium_bozen_ai_row_groups(
         article_code = _extract_token_from_value_or_evidence(
             article_code_raw,
             article_code_raw,
-            r"\b[0-9]{2}[A-Z]{2}[0-9A-Z-]{4,}\b",
+            bozen_fields.ARTICLE_PATTERN,
         )
         profile_code = _extract_token_from_value_or_evidence(
             profile_code_raw,
@@ -21140,9 +21134,30 @@ def _score_certificate_candidate(
         local_order = row_ddt_values.get("customer_order_no")
         cert_order = certificate_supplier_fields.get("customer_order_normalized") or (
             (matches.get("ordine_cliente_certificato") or {}).get("final"))
-        if (local_order and cert_order and not reader_same_token(local_order, cert_order)
-                and _bozen_row_identity_suffix(row)):
-            return None
+        if _bozen_row_identity_suffix(row):
+            if local_order and cert_order and not reader_same_token(local_order, cert_order):
+                return None
+            # A matching CDQ alone must not override a contradictory weight,
+            # cast or material in a same-run upload. Apply the same check as
+            # certificate-first, including equally plausible packing groups.
+            if certificate_number and ddt_certificate_number and not reader_same_token(
+                ddt_certificate_number, certificate_number
+            ):
+                return None
+            peers = [row]
+            if row.ddt_document is not None and row.cdq:
+                peers.extend(other for other in row.ddt_document.rows_as_ddt
+                             if other.id != row.id and reader_same_token(other.cdq, row.cdq))
+            chosen = _find_existing_aluminium_bozen_row_for_certificate(
+                rows=peers, certificate_number=certificate_number,
+                article=certificate_supplier_fields.get("article"),
+                profile_code=certificate_supplier_fields.get("profile_code"),
+                customer_order=cert_order, cast=certificate_cast, weight=certificate_weight,
+                alloy=_string_or_none(matches.get("lega_certificato", {}).get("final")),
+                diameter=_string_or_none(matches.get("diametro_certificato", {}).get("final")),
+            )
+            if chosen is not row:
+                return None
         article_match = (
             reader_normalize_match_token(ddt_supplier_fields.get("article"))
             and reader_normalize_match_token(ddt_supplier_fields.get("article"))
@@ -24446,7 +24461,7 @@ def _sanitize_aluminium_bozen_vision_certificate_fields(
         return _extract_token_from_value_or_evidence(
             value,
             evidence,
-            r"\b[0-9]{2}[A-Z]{2}[0-9A-Z-]{4,}\b",
+            bozen_fields.ARTICLE_PATTERN,
         )
 
     def _normalize_profile_code(value: str | None, evidence: str | None) -> str | None:
@@ -24470,8 +24485,8 @@ def _sanitize_aluminium_bozen_vision_certificate_fields(
         haystacks = [candidate for candidate in (value, evidence) if _string_or_none(candidate)]
         for haystack in haystacks:
             match = re.search(
-                r"\b([1-9][0-9]{3}[A-Z]{0,3})\s+(HF\s*/\s*F|H\s*/\s*F|G\s*/\s*F|GF|HF|F|T\d+[A-Z0-9/-]*)\b",
-                haystack.upper(),
+                bozen_fields.CERTIFICATE_ALLOY_PATTERN,
+                bozen_fields.normalize_g_state(haystack.upper()),
             )
             if match is None:
                 continue

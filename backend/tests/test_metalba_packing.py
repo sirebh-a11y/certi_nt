@@ -58,6 +58,32 @@ def candidates(payload=None):
 
 
 class MetalbaPackingTest(unittest.TestCase):
+    def test_quoted_indices_still_require_valid_positions_casts_and_printed_evidence(self):
+        data = fixture()
+        data["pages_read"] = ["1", "2", "3"]
+        data["rows"][0]["row_index"] = "1"
+        for package in data["packages"]:
+            for key in ("material_row_index", "page_number", "packing_row_index"):
+                package[key] = str(package[key])
+        self.assertEqual([(c.colata, c.peso_netto) for c in candidates(data)],
+                         [(c.colata, c.peso_netto) for c in candidates()])
+        first = data["packages"][0]
+        printed = {(2, first["package_id_raw"]): (Decimal(first["net_weight_raw"]), "OTHER99")}
+        for bad in ({}, {"net_weight_raw": "0"}):
+            payload = copy.deepcopy(data)
+            payload["packages"][0].update(bad)
+            disputes = {}
+            with self.assertRaises(MetalbaPackingReviewRequired):
+                s._parse_openai_json_payload_for_metalba_row_groups(
+                    json.dumps(payload), expected_pages={1, 2, 3}, packing_expected=True,
+                    printed_packages=printed, first_disputes=disputes)
+            self.assertIn(((2, first["package_id_raw"]), 1), disputes)
+        for bad in (dict(page_number="4"), dict(material_row_index="0"), dict(material_row_index="bad"),
+                    dict(package_id_raw=None, packing_row_index="1.5"), dict(colata_raw=None)):
+            payload = copy.deepcopy(data)
+            payload["packages"][0].update(bad)
+            self.assert_bad(payload)
+
     def test_printed_three_page_case_totals(self):
         values = candidates()
         self.assertEqual({c.colata:c.peso_netto for c in values}, {"26246A":"2143","26257A":"9954","26258A":"9978"})
