@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 from io import BytesIO
 from math import ceil
+from typing import Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from sqlalchemy import and_, or_
@@ -288,6 +289,7 @@ def build_supplier_kpi_xlsx(
     return _write_xlsx(
         [*sheets, *detail_sheets],
         filter_header_rows={name: SUPPLIER_DETAIL_HEADER_ROW for name, _ in detail_sheets},
+        kpi_numbers=True,
     )
 
 
@@ -586,6 +588,102 @@ def _format_decimal_it(value: float | None, *, digits: int) -> str:
     return f"{value:.{digits}f}".replace(".", ",")
 
 
+_NumberKind = Literal["integer", "measure", "weight", "percent_points"]
+_IT_XLSX_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:,[0-9]+)?|,[0-9]+)(?:[eE][+-]?[0-9]{1,3})?")
+_IT_XLSX_GROUPED = re.compile(
+    r"[+-]?[0-9]{1,3}(?P<separator>[. \u00a0\u202f])[0-9]{3}(?:(?P=separator)[0-9]{3})*(?:,[0-9]+)?"
+)
+
+_KPI_DETAILS: dict[str, _NumberKind] = {
+    "Ø": "measure", "Peso Kg": "weight", "N° colli": "integer",
+    "Ritardo giorni": "integer", "Tempo controllo giorni": "integer",
+    **{label: "percent_points" for label, _ in CHEMISTRY_EXPORT_FIELDS},
+    **{label: "measure" for label, _ in PROPERTY_EXPORT_FIELDS},
+    "A": "percent_points", "IACS%": "percent_points",
+}
+_KPI_SUMMARY: dict[str, _NumberKind] = {
+    "Tonnellate": "measure", "Ritardo medio": "measure", "Tempo medio controllo": "measure",
+    "Lotti totali": "integer", "Accettati": "integer", "Accettati con riserva": "integer", "Respinti": "integer",
+}
+_KPI_BUCKETS: dict[str, _NumberKind] = {
+    "Tonnellate": "measure", "Ritardo medio": "measure", "Tempo controllo": "measure",
+    "Lotti": "integer", "Accettati": "integer", "Riserva": "integer", "Respinti": "integer",
+}
+
+
+@dataclass(frozen=True)
+class _KpiNumberCells:
+    header_row: int = 0
+    columns: dict[int, _NumberKind] = field(default_factory=dict)
+    cells: dict[tuple[int, int], _NumberKind] = field(default_factory=dict)
+
+    def kind_at(self, row: int, column: int) -> _NumberKind | None:
+        return self.cells.get((row, column)) or (self.columns.get(column) if row > self.header_row else None)
+
+
+def _kpi_number_cells(name: str, rows: list[list[object]], detail_header: int | None) -> _KpiNumberCells:
+    if detail_header is not None and 1 <= detail_header <= len(rows):
+        return _KpiNumberCells(
+            detail_header,
+            {i: _KPI_DETAILS[label] for i, label in enumerate(rows[detail_header - 1], 1)
+             if isinstance(label, str) and label in _KPI_DETAILS},
+            {(3, 2): "integer"},
+        )
+    if name == "Sintesi periodo":
+        return _KpiNumberCells(cells={
+            (i, 2): _KPI_SUMMARY[row[0]] for i, row in enumerate(rows, 1)
+            if len(row) >= 2 and isinstance(row[0], str) and row[0] in _KPI_SUMMARY
+        })
+    if rows and name in {"Fornitori", "Mesi"}:
+        return _KpiNumberCells(1, {
+            i: _KPI_BUCKETS[label] for i, label in enumerate(rows[0], 1)
+            if isinstance(label, str) and label in _KPI_BUCKETS
+        })
+    return _KpiNumberCells()
+
+
+def _xlsx_number(formatted: str, kind: _NumberKind) -> tuple[Decimal, str] | None:
+    """Encode an unambiguous, already formatted KPI value as an Excel number."""
+    number = formatted.strip()
+    suffix = ""
+    if kind == "percent_points" and number.endswith("%"):
+        without_percent = number[:-1].rstrip()
+        # A bare 12,5 and an explicit 12,5% represent the same number in these columns.
+        # Quote the symbol in the display format so Excel does not multiply by 100.
+        suffix = '"%"' if without_percent == number[:-1] else '" %"'
+        number = without_percent
+    if kind == "integer" and re.fullmatch(r"[+-]?[0-9]+", number) is None:
+        return None
+
+    grouped = _IT_XLSX_GROUPED.fullmatch(number)
+    if kind == "weight" and grouped is not None and grouped["separator"] not in {".", " "}:
+        return None  # The existing KPI weight total does not interpret non-breaking separators.
+    if grouped is not None and (kind == "weight" or "," in number):
+        number = number.replace(grouped["separator"], "")
+    elif _IT_XLSX_DECIMAL.fullmatch(number) is None:
+        return None
+
+    mantissa, exponent, exp_value = number.lower().partition("e")
+    if kind == "weight" and exponent:
+        # Older weight totals can treat some dotted mantissas as grouping.
+        # The localized display no longer distinguishes these from decimal commas.
+        return None
+    decimals = len(mantissa.partition(",")[2])
+    value = Decimal(number.replace(",", "."))
+    significant_digits = len("".join(map(str, value.as_tuple().digits)).rstrip("0"))
+    if decimals > 30 or significant_digits > 15 or not -307 <= value.adjusted() <= (307 if exponent else 14):
+        return None  # Excel cannot safely preserve the value or its precision.
+    # A number with an exponent retains scientific notation, not its expanded decimal.
+    if exponent and abs(int(exp_value)) > 307:
+        return None
+    format_code = "#,##0" if grouped is not None else "0"
+    if decimals:
+        format_code += "." + "0" * decimals
+    if exponent:
+        format_code += "E+00"
+    return value, format_code + suffix
+
+
 @dataclass(frozen=True)
 class _SheetTableFilter:
     header_row: int
@@ -601,6 +699,7 @@ def _write_xlsx(
     sheets: list[tuple[str, list[list[object]]]],
     *,
     filter_header_rows: dict[str, int] | None = None,
+    kpi_numbers: bool = False,
 ) -> bytes:
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
@@ -635,6 +734,7 @@ def _write_xlsx(
         workbook_rels = []
         overrides = []
         filter_names = []
+        number_formats: dict[str, int] = {}
         for index, (name, rows) in enumerate(sheets, start=1):
             workbook_sheets.append(f'<sheet name="{escape(name)}" sheetId="{index}" r:id="rId{index}"/>')
             workbook_rels.append(
@@ -654,7 +754,11 @@ def _write_xlsx(
                     f'<definedName name="_xlnm._FilterDatabase" localSheetId="{index - 1}" hidden="1">'
                     f"{filter_name_ref}</definedName>"
                 )
-            archive.writestr(f"xl/worksheets/sheet{index}.xml", _sheet_xml(rows, table_filter=table_filter))
+            number_cells = _kpi_number_cells(name, rows, header_row) if kpi_numbers else None
+            archive.writestr(
+                f"xl/worksheets/sheet{index}.xml",
+                _sheet_xml(rows, table_filter=table_filter, number_cells=number_cells, number_formats=number_formats),
+            )
 
         book_views = "<bookViews><workbookView/></bookViews>" if filter_names else ""
         defined_names = f"<definedNames>{''.join(filter_names)}</definedNames>" if filter_names else ""
@@ -687,18 +791,27 @@ def _write_xlsx(
   <Relationship Id="rId{len(sheets) + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>""",
         )
+        number_format_xml = ""
+        number_style_xml = ""
+        for code, style in number_formats.items():
+            # Styles 0/1 keep the existing plain/wrapped cells. Custom number formats start at 164.
+            number_format_id = style + 162
+            number_format_xml += f'<numFmt numFmtId="{number_format_id}" formatCode="{escape(code)}"/>'
+            number_style_xml += (
+                f'<xf numFmtId="{number_format_id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+            )
         archive.writestr(
             "xl/styles.xml",
-            """<?xml version="1.0" encoding="UTF-8"?>
+            f"""<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <numFmts count="0"/>
+  <numFmts count="{len(number_formats)}">{number_format_xml}</numFmts>
   <fonts count="1"><font><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/></font></fonts>
   <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
   <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+  <cellXfs count="{len(number_formats) + 2}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf>
-  </cellXfs>
+  {number_style_xml}</cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
   <dxfs count="0"/>
   <tableStyles count="0" defaultTableStyle="TableStyleMedium9" defaultPivotStyle="PivotStyleLight16"/>
@@ -707,7 +820,13 @@ def _write_xlsx(
     return output.getvalue()
 
 
-def _sheet_xml(rows: list[list[object]], *, table_filter: _SheetTableFilter | None = None) -> str:
+def _sheet_xml(
+    rows: list[list[object]],
+    *,
+    table_filter: _SheetTableFilter | None = None,
+    number_cells: _KpiNumberCells | None = None,
+    number_formats: dict[str, int] | None = None,
+) -> str:
     column_widths = _column_widths(rows)
     # Reserve room for the drop-down without widening columns that already have enough space.
     sheet_views = auto_filter = ""
@@ -741,7 +860,14 @@ def _sheet_xml(rows: list[list[object]], *, table_filter: _SheetTableFilter | No
             line_count = _wrapped_line_count(text_value, column_widths[column_index - 1])
             row_line_count = max(row_line_count, line_count)
             style_attribute = ' s="1"' if line_count > 1 else ""
-            if row_index > SUPPLIER_DETAIL_HEADER_ROW and column_index == package_column and type(value) is int:
+            kind = number_cells.kind_at(row_index, column_index) if number_cells is not None else None
+            numeric = _xlsx_number(text_value, kind) if kind is not None else None
+            if numeric is not None and number_formats is not None:
+                excel_value, format_code = numeric
+                style = number_formats.setdefault(format_code, len(number_formats) + 2)
+                cells.append(f'<c r="{cell_ref}" s="{style}" t="n"><v>{excel_value}</v></c>')
+            elif (kind is None and row_index > SUPPLIER_DETAIL_HEADER_ROW
+                  and column_index == package_column and type(value) is int):
                 cells.append(f'<c r="{cell_ref}"{style_attribute} t="n"><v>{value}</v></c>')
             else:
                 cells.append(f'<c r="{cell_ref}"{style_attribute} t="inlineStr"><is><t>{escape(text_value)}</t></is></c>')

@@ -23,6 +23,7 @@ from app.modules.suppliers.models import Supplier
 
 
 def _sheets(content):
+    """Extract raw cell values: XLSX stores numbers with a dot, not the displayed comma."""
     ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with ZipFile(BytesIO(content)) as archive:
         workbook = ET.fromstring(archive.read("xl/workbook.xml"))
@@ -129,7 +130,7 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
                         quoted_name = name.replace("'", "''")
                         self.assertEqual(defined_name.text, f"'{quoted_name}'!$A$5:$AP${5 + count}")
 
-    def test_workbook_uses_decimal_commas_in_detail_without_changing_kpi_or_source_text(self):
+    def test_workbook_stores_numeric_values_without_changing_kpi_or_source_text(self):
         closed = self.lot(1)
         closed.validata_finale = True
         closed.qualita_valutazione = "accettato"
@@ -169,8 +170,8 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         [lot] = _detail(sheets["Leichtmetall"])
         self.assertEqual(
             {name: lot[name] for name in ("Ø", "Peso Kg", "Si", "Fe", "Pb", "Ti", "Rp0,2", "Rp0,2/Rm", "Zn")},
-            {"Ø": "150,5", "Peso Kg": "1250,20", "Si": "0,22", "Fe": "0,0900", "Pb": "0,0027",
-             "Ti": "<0,001", "Rp0,2": "378,3", "Rp0,2/Rm": "0,67", "Zn": "-"},
+            {"Ø": "150.5", "Peso Kg": "1250.20", "Si": "0.22", "Fe": "0.0900", "Pb": "0.0027",
+             "Ti": "<0,001", "Rp0,2": "378.3", "Rp0,2/Rm": "0.67", "Zn": "-"},
         )
         self.assertEqual(
             [lot[name] for name in ("CDQ", "Colata", "DDT", "Vs. ODV", "Note", "N° colli", "Tempo controllo giorni")],
@@ -179,12 +180,12 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         [open_lot] = _detail(sheets["Metalba"])
         self.assertEqual(
             [open_lot[name] for name in ("Peso Kg", "Fe", "HB", "Rm", "Tempo controllo giorni")],
-            ["6.958", "0,0700", "90,5", "-", ""],
+            ["6958", "0.0700", "90.5", "-", ""],
         )
-        self.assertEqual(sheets["Sintesi periodo"][3], ["Tonnellate", "1,250"])
-        self.assertEqual(sheets["Sintesi periodo"][-1][1], "0,00")
-        self.assertEqual(sheets["Fornitori"][1][1], "1,250")
-        self.assertEqual(sheets["Mesi"][1][-1], "1,250")
+        self.assertEqual(sheets["Sintesi periodo"][3], ["Tonnellate", "1.250"])
+        self.assertEqual(sheets["Sintesi periodo"][-1][1], "0.00")
+        self.assertEqual(sheets["Fornitori"][1][1], "1.250")
+        self.assertEqual(sheets["Mesi"][1][-1], "1.250")
         after = build_supplier_kpi_summary(self.db, year=2026, month=11)
         self.assertEqual(after.model_dump(exclude={"generated_at"}), before.model_dump(exclude={"generated_at"}))
         self.assertEqual((closed.peso, closed.diametro, final.valore_finale, standardized.valore_standardizzato),
@@ -215,14 +216,14 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
                 self.assertEqual(summary.totals.tempo_medio_controllo_giorni, 0)
                 self.assertEqual(sheets["Sintesi periodo"][4], ["Lotti totali", str(closed)])
                 self.assertEqual(sheets["Mesi"][1][1], str(closed))
-                self.assertEqual(sheets["Fornitori"][1][2:], [str(closed), "0", "0", str(closed), "-", "0,00"])
+                self.assertEqual(sheets["Fornitori"][1][2:], [str(closed), "0", "0", str(closed), "-", "0.00"])
 
         reopen_final_validation(self.db, lot, actor_id=1)
         reopened = self.export(month=11)
         self.assertEqual([r["Valutazione"] for r in _detail(reopened["Leichtmetall"])],
                          ["Da valutare", "Da valutare – proprietà da completare"])
         self.assertEqual(reopened["Sintesi periodo"][4], ["Lotti totali", "0"])
-        self.assertEqual(reopened["Fornitori"][1][-1], "0,00")
+        self.assertEqual(reopened["Fornitori"][1][-1], "0.00")
 
     def test_export_excludes_other_open_blocks_and_unverified_compound_match(self):
         for number, block in ((374, "note"), (375, "chimica"), (376, "ddt")):
@@ -254,7 +255,7 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         sheets = self.export(month=11)
         [row] = _detail(sheets["Leichtmetall"])
         self.assertEqual((row["N."], row["Valutazione"], row["Si"], row["HB"], row["Rm"]),
-                         ("301", "Da valutare – proprietà da completare", "0,22", "90", "-"))
+                         ("301", "Da valutare – proprietà da completare", "0.22", "90", "-"))
         self.assertEqual([r["N."] for r in _detail(sheets["Metalba"])], ["302"])
         quarter = self.export(quarter=3, supplier_id=self.leicht.id)
         self.assertNotIn("Metalba", quarter)
@@ -271,9 +272,9 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         self.assertEqual(before["Sintesi periodo"][:-2], after["Sintesi periodo"][:-2])
         self.assertEqual(before["Fornitori"][1][:6], after["Fornitori"][1][:6])
         self.assertEqual(before["Mesi"], after["Mesi"])
-        self.assertEqual(before["Sintesi periodo"][-1][1], "4,00")
-        self.assertEqual(after["Sintesi periodo"][-1][1], "2,00")
-        self.assertEqual(after["Fornitori"][1][-1], "2,00")
+        self.assertEqual(before["Sintesi periodo"][-1][1], "4.00")
+        self.assertEqual(after["Sintesi periodo"][-1][1], "2.00")
+        self.assertEqual(after["Fornitori"][1][-1], "2.00")
         self.assertEqual(_detail(before["Leichtmetall"])[0], _detail(after["Leichtmetall"])[0])
 
     def test_leichtmetall_november_delays_and_no_duplicate_after_acceptance(self):
@@ -292,8 +293,8 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         self.assertEqual(summary.by_supplier[0].metrics, summary.totals)
 
         xlsx = _sheets(build_supplier_kpi_xlsx(self.db, **params))
-        self.assertEqual(xlsx["Sintesi periodo"][-2][1], "1,00")
-        self.assertEqual(xlsx["Fornitori"][1][-2:], ["1,00", "0,00"])
+        self.assertEqual(xlsx["Sintesi periodo"][-2][1], "1.00")
+        self.assertEqual(xlsx["Fornitori"][1][-2:], ["1.00", "0.00"])
         rows = _detail(xlsx["Leichtmetall"])
         self.assertEqual([(r["Ritardo giorni"], r["Tempo controllo giorni"]) for r in rows[-2:]], [("-7", "0"), ("-2", "0")])
 
@@ -322,7 +323,7 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         summary = build_supplier_kpi_summary(self.db, year=2026, month=12)
         self.assertEqual(summary.totals.lotti_totali, 0)
         self.assertEqual((summary.totals.ritardo_medio_giorni, summary.totals.tempo_medio_controllo_giorni), (-4, 1))
-        self.assertEqual(sheets["Fornitori"][1][2:], ["0", "0", "0", "0", "-4,00", "1,00"])
+        self.assertEqual(sheets["Fornitori"][1][2:], ["0", "0", "0", "0", "-4.00", "1.00"])
 
     def test_identical_month_quarter_year_and_supplier_filters_for_app_and_export(self):
         dates = [date(2026, 1, 1), date(2026, 3, 31), date(2026, 4, 1), date(2026, 6, 30),
@@ -346,7 +347,7 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
                 self.assertNotIn("Metalba", xlsx)
                 self.assertEqual([int(r["N."]) for r in _detail(xlsx["Leichtmetall"])], expected)
                 self.assertEqual(summary.totals.ritardo_medio_giorni, score)
-                self.assertEqual(xlsx["Fornitori"][1][-2], f"{score:.2f}".replace(".", ","))
+                self.assertEqual(xlsx["Fornitori"][1][-2], f"{score:.2f}")
                 self.assertEqual(summary.totals.lotti_totali, 0)
                 if params.get("month") in (9, 12):
                     # Acceptance is in the following month. The lot stays in its receipt month;

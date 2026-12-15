@@ -1,15 +1,20 @@
 import unittest
+from decimal import Decimal
 from io import BytesIO
 from types import SimpleNamespace
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from app.modules.supplier_kpi.service import (
+    CHEMISTRY_EXPORT_FIELDS,
     MAX_EXCEL_COLUMN_WIDTH,
+    PROPERTY_EXPORT_FIELDS,
+    _column_name,
     _format_export_measure,
     _sheet_xml,
     _supplier_detail_rows,
     _write_xlsx,
+    _xlsx_number,
 )
 
 
@@ -148,6 +153,102 @@ class SupplierKpiXlsxFormatTest(unittest.TestCase):
             ElementTree.tostring(filtered.find("x:sheetData", SPREADSHEET_NAMESPACE)).strip(),
             ElementTree.tostring(original.find("x:sheetData", SPREADSHEET_NAMESPACE)).strip(),
         )
+
+    def test_numeric_encoding_preserves_value_scale_and_source_precision(self):
+        examples = (
+            ("6.958", "weight", "6958", "#,##0"),
+            ("0.125", "weight", "125", "#,##0"),
+            ("1.234.567", "weight", "1234567", "#,##0"),
+            ("1.250,50", "weight", "1250.50", "#,##0.00"),
+            ("1 250,50", "weight", "1250.50", "#,##0.00"),
+            ("1\u202f250,50", "measure", "1250.50", "#,##0.00"),
+            ("1250,20", "weight", "1250.20", "0.00"),
+            ("6,958", "measure", "6.958", "0.000"),
+            ("0,0900", "percent_points", "0.0900", "0.0000"),
+            ("0,000", "measure", "0", "0.000"),
+            ("-4", "integer", "-4", "0"),
+            ("1,25E-3", "measure", "0.00125", "0.00E+00"),
+            ("12,5%", "percent_points", "12.5", '0.0"%"'),
+            ("12,50 %", "percent_points", "12.50", '0.00" %"'),
+        )
+        for value, kind, expected, format_code in examples:
+            with self.subTest(value=value, kind=kind):
+                self.assertEqual(_xlsx_number(value, kind), (Decimal(expected), format_code))
+
+    def test_qualified_missing_ambiguous_and_overprecision_values_are_not_numbers(self):
+        for value, kind in (
+            ("", "integer"), ("-", "measure"), ("<0,001", "percent_points"), ("≥0,010", "measure"),
+            ("1,250.50", "weight"), ("0.1.2", "weight"), ("1\u202f250,50", "weight"),
+            ("1,2E3", "weight"), ("N/D", "measure"), ("12 mg", "measure"),
+            ("1450,25", "integer"), ("12,5%", "measure"), ("12 5", "weight"),
+            ("1234567890123456", "weight"), ("1E-999", "measure"), ("=12+1", "measure"),
+        ):
+            with self.subTest(value=value, kind=kind):
+                self.assertIsNone(_xlsx_number(value, kind))
+
+    def test_export_types_and_number_formats_cover_all_kpi_sheets_without_touching_ids(self):
+        labels = [
+            "N.", "Data ricezione", "Fornitore", "Lega", "Ø", "CDQ", "Colata", "DDT",
+            "Peso Kg", "Vs. ODV", "Data richiesta", "Note", "N° colli", "Ritardo giorni",
+            "Tempo controllo giorni",
+            *[label for label, _ in CHEMISTRY_EXPORT_FIELDS],
+            *[label for label, _ in PROPERTY_EXPORT_FIELDS],
+        ]
+        typed = {
+            "Ø": "150,5", "Peso Kg": "6.958", "N° colli": "0", "Ritardo giorni": "-4",
+            "Tempo controllo giorni": "0",
+            **{label: "0,0900" for label, _ in CHEMISTRY_EXPORT_FIELDS},
+            **{label: "12,50" for label, _ in PROPERTY_EXPORT_FIELDS},
+            "IACS%": "12,50 %",
+        }
+        protected = {
+            "N.": "001", "Data ricezione": "02/12/2026", "Fornitore": "001", "Lega": "06082",
+            "CDQ": "0012", "Colata": "00.012", "DDT": "12.034", "Vs. ODV": "1234",
+            "Data richiesta": "01/12/2026", "Note": "=1+2",
+        }
+        row_one = typed | protected
+        row_two = row_one | {"Peso Kg": "1,250.50", "Fe": "<0,001", "HB": "-", "N° colli": ""}
+        detail = [
+            ["Fornitore", "Test"], ["Periodo", "2026"], ["Righe", 2], [],
+            labels, [row_one[label] for label in labels], [row_two[label] for label in labels],
+        ]
+        sheets = [
+            ("Sintesi periodo", [["Periodo", "2026"], ["Tonnellate", "6,958"], ["Lotti totali", 1],
+                                ["Ritardo medio", "-4,00"], ["Tempo medio controllo", "-"]]),
+            ("Fornitori", [["Fornitore", "Tonnellate", "Lotti", "Ritardo medio"], ["001", "6,958", 1, "-4,00"]]),
+            ("Mesi", [["Mese", "Lotti", "Tonnellate"], ["Gen", 0, "0,000"]]),
+            ("Test", detail),
+        ]
+        ns = SPREADSHEET_NAMESPACE
+        with ZipFile(BytesIO(_write_xlsx(sheets, filter_header_rows={"Test": 5}, kpi_numbers=True))) as archive:
+            styles = ElementTree.fromstring(archive.read("xl/styles.xml"))
+            formats = {f.get("numFmtId"): f.get("formatCode") for f in styles.findall("x:numFmts/x:numFmt", ns)}
+            xfs = styles.findall("x:cellXfs/x:xf", ns)
+
+            def read_cell(sheet, ref):
+                root = ElementTree.fromstring(archive.read(f"xl/worksheets/sheet{sheet}.xml"))
+                cell = root.find(f"x:sheetData/x:row/x:c[@r='{ref}']", ns)
+                return cell.get("t"), "".join(cell.itertext()), formats.get(xfs[int(cell.get("s", 0))].get("numFmtId"))
+
+            self.assertEqual(read_cell(1, "B2"), ("n", "6.958", "0.000"))
+            self.assertEqual(read_cell(1, "B3"), ("n", "1", "0"))
+            self.assertEqual(read_cell(1, "B4"), ("n", "-4.00", "0.00"))
+            self.assertEqual(read_cell(1, "B5"), ("inlineStr", "-", None))
+            self.assertEqual(read_cell(2, "A2"), ("inlineStr", "001", None))
+            self.assertEqual(read_cell(2, "B2"), ("n", "6.958", "0.000"))
+            self.assertEqual(read_cell(3, "B2"), ("n", "0", "0"))
+            self.assertEqual(read_cell(3, "C2"), ("n", "0.000", "0.000"))
+            self.assertEqual(read_cell(4, "B3"), ("n", "2", "0"))
+            self.assertEqual(read_cell(4, "I6"), ("n", "6958", "#,##0"))
+            for idx, label in enumerate(labels, 1):
+                ref = _column_name(idx) + "6"
+                if label in typed:
+                    self.assertEqual(read_cell(4, ref)[0], "n", label)
+                else:
+                    self.assertEqual(read_cell(4, ref), ("inlineStr", protected[label], None), label)
+            for label, original in (("Peso Kg", "1,250.50"), ("Fe", "<0,001"), ("HB", "-"), ("N° colli", "")):
+                ref = _column_name(labels.index(label) + 1) + "7"
+                self.assertEqual(read_cell(4, ref), ("inlineStr", original, None), label)
 
 
 if __name__ == "__main__":
