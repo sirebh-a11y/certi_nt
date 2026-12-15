@@ -1,12 +1,15 @@
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from app.modules.supplier_kpi.service import (
     MAX_EXCEL_COLUMN_WIDTH,
     _format_export_measure,
     _sheet_xml,
     _supplier_detail_rows,
+    _write_xlsx,
 )
 
 
@@ -123,6 +126,28 @@ class SupplierKpiXlsxFormatTest(unittest.TestCase):
         self.assertIsNotNone(long_row)
         self.assertEqual(long_row.attrib["customHeight"], "1")
         self.assertGreater(float(long_row.attrib["ht"]), 15)
+
+    def test_filter_padding_preserves_cell_values_and_types(self):
+        rows = [
+            ["Fornitore", "Test"], ["Periodo", "2026"], ["Righe", 2], [],
+            ["Tempo controllo giorni", "N° colli", "Fe", "Note", "CDQ", "Data ricezione"],
+            ["0", 0, "0,0900", "Una nota molto lunga " * 20, "001.25", "05/09/2026"],
+            ["", "", "<0,001", "-", "001.26", "06/09/2026"],
+        ]
+        original = ElementTree.fromstring(_sheet_xml(rows))
+        with ZipFile(BytesIO(_write_xlsx([("Test", rows)], filter_header_rows={"Test": 5}))) as archive:
+            filtered = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+
+        def widths(root):
+            return [float(c.attrib["width"]) for c in root.findall("x:cols/x:col", SPREADSHEET_NAMESPACE)]
+
+        self.assertGreater(widths(filtered)[0], widths(original)[0])
+        self.assertEqual(widths(filtered)[2:5], widths(original)[2:5])
+        self.assertEqual(widths(filtered)[3], MAX_EXCEL_COLUMN_WIDTH)
+        self.assertEqual(
+            ElementTree.tostring(filtered.find("x:sheetData", SPREADSHEET_NAMESPACE)).strip(),
+            ElementTree.tostring(original.find("x:sheetData", SPREADSHEET_NAMESPACE)).strip(),
+        )
 
 
 if __name__ == "__main__":

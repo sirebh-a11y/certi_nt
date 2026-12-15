@@ -52,8 +52,10 @@ INVALID_SHEET_NAME_CHARS = set("[]:*?/\\")
 MIN_EXCEL_COLUMN_WIDTH = 8.0
 MAX_EXCEL_COLUMN_WIDTH = 48.0
 EXCEL_COLUMN_WIDTH_PADDING = 2.0
+EXCEL_FILTER_HEADER_PADDING = 4.0
 DEFAULT_EXCEL_ROW_HEIGHT = 15.0
 MAX_EXCEL_ROW_HEIGHT = 409.0
+SUPPLIER_DETAIL_HEADER_ROW = 5
 PENDING_PROPERTIES = "Da valutare – proprietà da completare"
 PENDING_JUDGMENT = "Da valutare"
 
@@ -276,16 +278,17 @@ def build_supplier_kpi_xlsx(
             ],
         ),
     ]
-    sheets.extend(
-        _supplier_detail_sheets(
-            detail_rows,
-            period_label=period_label,
-            supplier_label=supplier_label,
-            non_working_dates=non_working_dates,
-            pending_labels=pending_labels,
-        )
+    detail_sheets = _supplier_detail_sheets(
+        detail_rows,
+        period_label=period_label,
+        supplier_label=supplier_label,
+        non_working_dates=non_working_dates,
+        pending_labels=pending_labels,
     )
-    return _write_xlsx(sheets)
+    return _write_xlsx(
+        [*sheets, *detail_sheets],
+        filter_header_rows={name: SUPPLIER_DETAIL_HEADER_ROW for name, _ in detail_sheets},
+    )
 
 
 def _kpi_calendar(db: Session, rows: list[AcquisitionRow]) -> set[date]:
@@ -583,7 +586,22 @@ def _format_decimal_it(value: float | None, *, digits: int) -> str:
     return f"{value:.{digits}f}".replace(".", ",")
 
 
-def _write_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
+@dataclass(frozen=True)
+class _SheetTableFilter:
+    header_row: int
+    last_column: str
+    last_row: int
+
+    def range_ref(self, *, absolute: bool = False) -> str:
+        marker = "$" if absolute else ""
+        return f"{marker}A{marker}{self.header_row}:{marker}{self.last_column}{marker}{self.last_row}"
+
+
+def _write_xlsx(
+    sheets: list[tuple[str, list[list[object]]]],
+    *,
+    filter_header_rows: dict[str, int] | None = None,
+) -> bytes:
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
         archive.writestr(
@@ -616,6 +634,7 @@ def _write_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
         workbook_sheets = []
         workbook_rels = []
         overrides = []
+        filter_names = []
         for index, (name, rows) in enumerate(sheets, start=1):
             workbook_sheets.append(f'<sheet name="{escape(name)}" sheetId="{index}" r:id="rId{index}"/>')
             workbook_rels.append(
@@ -624,7 +643,21 @@ def _write_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
             overrides.append(
                 f'<Override PartName="/xl/worksheets/sheet{index}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
             )
-            archive.writestr(f"xl/worksheets/sheet{index}.xml", _sheet_xml(rows))
+            table_filter = None
+            header_row = (filter_header_rows or {}).get(name)
+            if header_row is not None and 1 <= header_row < len(rows) and rows[header_row - 1]:
+                table_filter = _SheetTableFilter(header_row, _column_name(len(rows[header_row - 1])), len(rows))
+                # Excel's hidden, sheet-local name for the same range, including names with apostrophes.
+                sheet_ref = name.replace("'", "''")
+                filter_name_ref = escape(f"'{sheet_ref}'!{table_filter.range_ref(absolute=True)}")
+                filter_names.append(
+                    f'<definedName name="_xlnm._FilterDatabase" localSheetId="{index - 1}" hidden="1">'
+                    f"{filter_name_ref}</definedName>"
+                )
+            archive.writestr(f"xl/worksheets/sheet{index}.xml", _sheet_xml(rows, table_filter=table_filter))
+
+        book_views = "<bookViews><workbookView/></bookViews>" if filter_names else ""
+        defined_names = f"<definedNames>{''.join(filter_names)}</definedNames>" if filter_names else ""
 
         archive.writestr(
             "[Content_Types].xml",
@@ -643,7 +676,7 @@ def _write_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
             "xl/workbook.xml",
             f"""<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>{''.join(workbook_sheets)}</sheets>
+  {book_views}<sheets>{''.join(workbook_sheets)}</sheets>{defined_names}
 </workbook>""",
         )
         archive.writestr(
@@ -674,10 +707,26 @@ def _write_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
     return output.getvalue()
 
 
-def _sheet_xml(rows: list[list[object]]) -> str:
+def _sheet_xml(rows: list[list[object]], *, table_filter: _SheetTableFilter | None = None) -> str:
     column_widths = _column_widths(rows)
-    # Only the new package-count column changes type; preserve legacy exports.
-    package_column = rows[4].index("N° colli") + 1 if len(rows) > 4 and "N° colli" in rows[4] else None
+    # Reserve room for the drop-down without widening columns that already have enough space.
+    sheet_views = auto_filter = ""
+    if table_filter is not None:
+        for index, label in enumerate(rows[table_filter.header_row - 1]):
+            width_with_button = len(str(label)) + EXCEL_FILTER_HEADER_PADDING
+            column_widths[index] = min(MAX_EXCEL_COLUMN_WIDTH, max(column_widths[index], width_with_button))
+        first_data_cell = f"A{table_filter.header_row + 1}"
+        sheet_views = (
+            '<sheetViews><sheetView workbookViewId="0">'
+            f'<pane ySplit="{table_filter.header_row}" topLeftCell="{first_data_cell}" '
+            'activePane="bottomLeft" state="frozen"/>'
+            f'<selection pane="bottomLeft" activeCell="{first_data_cell}" sqref="{first_data_cell}"/>'
+            '</sheetView></sheetViews>'
+        )
+        auto_filter = f'<autoFilter ref="{table_filter.range_ref()}"/>'
+    # Preserve the type of the package-count column and of all other legacy export cells.
+    package_header = rows[SUPPLIER_DETAIL_HEADER_ROW - 1] if len(rows) >= SUPPLIER_DETAIL_HEADER_ROW else []
+    package_column = package_header.index("N° colli") + 1 if "N° colli" in package_header else None
     xml_columns = "".join(
         f'<col min="{column_index}" max="{column_index}" width="{width:.2f}" customWidth="1"/>'
         for column_index, width in enumerate(column_widths, start=1)
@@ -692,7 +741,7 @@ def _sheet_xml(rows: list[list[object]]) -> str:
             line_count = _wrapped_line_count(text_value, column_widths[column_index - 1])
             row_line_count = max(row_line_count, line_count)
             style_attribute = ' s="1"' if line_count > 1 else ""
-            if row_index > 5 and column_index == package_column and type(value) is int:
+            if row_index > SUPPLIER_DETAIL_HEADER_ROW and column_index == package_column and type(value) is int:
                 cells.append(f'<c r="{cell_ref}"{style_attribute} t="n"><v>{value}</v></c>')
             else:
                 cells.append(f'<c r="{cell_ref}"{style_attribute} t="inlineStr"><is><t>{escape(text_value)}</t></is></c>')
@@ -704,8 +753,8 @@ def _sheet_xml(rows: list[list[object]]) -> str:
     columns_section = f"<cols>{xml_columns}</cols>" if xml_columns else ""
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  {columns_section}
-  <sheetData>{''.join(xml_rows)}</sheetData>
+  {sheet_views}{columns_section}
+  <sheetData>{''.join(xml_rows)}</sheetData>{auto_filter}
 </worksheet>"""
 
 

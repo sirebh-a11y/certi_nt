@@ -80,6 +80,55 @@ class SupplierKpiPendingExportTest(unittest.TestCase):
         self.db.commit()
         return _sheets(build_supplier_kpi_xlsx(self.db, year=2026, **params))
 
+    def test_filter_and_freeze_are_local_to_each_exported_supplier_detail(self):
+        self.metalba.ragione_sociale = "D'Acciaio & Figli"
+        self.lot(1, receipt=date(2026, 9, 30))
+        self.lot(2, receipt=date(2026, 11, 9))
+        self.lot(3, self.metalba, receipt=date(2026, 11, 10))
+        self.db.commit()
+        ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        summaries = ["Sintesi periodo", "Fornitori", "Mesi"]
+        for scope, expected in (
+            ({}, [("D'Acciaio & Figli", 1), ("Leichtmetall", 2)]),
+            ({"month": 11}, [("D'Acciaio & Figli", 1), ("Leichtmetall", 1)]),
+            ({"quarter": 3, "supplier_id": self.leicht.id}, [("Leichtmetall", 1)]),
+            ({"month": 1, "supplier_id": self.metalba.id}, []),
+        ):
+            with self.subTest(scope=scope):
+                with ZipFile(BytesIO(build_supplier_kpi_xlsx(self.db, year=2026, **scope))) as archive:
+                    book = ET.fromstring(archive.read("xl/workbook.xml"))
+                    self.assertEqual(
+                        [s.get("name") for s in book.findall("s:sheets/s:sheet", ns)],
+                        summaries + [name for name, _ in expected],
+                    )
+                    names = book.findall("s:definedNames/s:definedName", ns)
+                    self.assertEqual(len(names), len(expected))
+                    self.assertEqual(book.find("s:bookViews/s:workbookView", ns) is not None, bool(expected))
+                    for index in range(1, 4):
+                        summary = ET.fromstring(archive.read(f"xl/worksheets/sheet{index}.xml"))
+                        self.assertIsNone(summary.find("s:autoFilter", ns))
+                        self.assertIsNone(summary.find("s:sheetViews", ns))
+                    for index, (name, count) in enumerate(expected, 4):
+                        detail = ET.fromstring(archive.read(f"xl/worksheets/sheet{index}.xml"))
+                        # The worksheet elements must appear in this order for Excel.
+                        self.assertEqual([node.tag.rsplit("}", 1)[-1] for node in detail],
+                                         ["sheetViews", "cols", "sheetData", "autoFilter"])
+                        pane = detail.find("s:sheetViews/s:sheetView/s:pane", ns)
+                        self.assertEqual(pane.attrib, {
+                            "ySplit": "5", "topLeftCell": "A6", "activePane": "bottomLeft", "state": "frozen",
+                        })
+                        table_filter = detail.find("s:autoFilter", ns)
+                        self.assertEqual(table_filter.attrib, {"ref": f"A5:AP{5 + count}"})
+                        self.assertEqual(len(table_filter), 0)  # No value is filtered out at download.
+                        self.assertEqual(len(detail.findall("s:sheetData/s:row/s:c[@r='AP5']", ns)), 1)
+                        self.assertEqual(len(detail.findall("s:sheetData/s:row", ns)), 5 + count)
+                        defined_name = names[index - 4]
+                        self.assertEqual(defined_name.attrib, {
+                            "name": "_xlnm._FilterDatabase", "localSheetId": str(index - 1), "hidden": "1",
+                        })
+                        quoted_name = name.replace("'", "''")
+                        self.assertEqual(defined_name.text, f"'{quoted_name}'!$A$5:$AP${5 + count}")
+
     def test_workbook_uses_decimal_commas_in_detail_without_changing_kpi_or_source_text(self):
         closed = self.lot(1)
         closed.validata_finale = True
