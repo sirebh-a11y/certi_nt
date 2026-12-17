@@ -11,7 +11,7 @@ import time
 import pytesseract
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from pathlib import Path
 from typing import Iterable, cast
 from uuid import uuid4
@@ -8881,6 +8881,10 @@ def _add_failed_notification_item(failed_items: list[dict[str, str]], *, file_na
         failed_items.append(item)
 
 
+def _failed_document_summary(items: list[dict[str, str]]) -> str:
+    return " | ".join(f"{item['file_name']}: {item['reason']}" for item in items)
+
+
 def _error_detail_text(exc: Exception) -> str:
     if isinstance(exc, HTTPException):
         return str(exc.detail)
@@ -9019,10 +9023,10 @@ def _send_autonomous_run_notification(
         lines.append("Errori:")
         for item in normalized_failed_items:
             lines.append(f"- {item['file_name']}: {item['reason']}")
-    if run.ultimo_errore:
+    if run.ultimo_errore and run.ultimo_errore != _failed_document_summary(normalized_failed_items):
         lines.extend(["", f"Errore/avviso: {run.ultimo_errore}"])
     if normalized_failed_items:
-        lines.extend(["", "Ricaricare i file con errori in un nuovo batch se necessario."])
+        lines.extend(["", "Verificare i file indicati. Non ricaricare i documenti elaborati correttamente."])
     lines.extend(["", "Controlla la pagina Incoming Materiale per completare le verifiche."])
     body = "\n".join(lines)
 
@@ -9116,7 +9120,9 @@ def run_autonomous_processing(
             certificate_document_ids = [d.id for d in explicit_documents if d.tipo_documento == "certificato"]
             _save_run(db, run, ddt_document_ids=json.dumps(ddt_document_ids), certificate_document_ids=json.dumps(certificate_document_ids),
                       totale_documenti_ddt=len(ddt_document_ids), totale_documenti_certificato=len(certificate_document_ids))
-        blocked_ids = db.info.get(TYPE_GUARD_BLOCKED_KEY, set())
+        # A run owns its session. Share exclusions with the existing DDT-first,
+        # certificate-first and cross-run rematch guards, never with later runs.
+        blocked_ids = db.info.setdefault(TYPE_GUARD_BLOCKED_KEY, set())
         ddt_documents = [_get_document_of_type(db, document_id, "ddt") for document_id in ddt_document_ids if document_id not in blocked_ids]
         usable_certificate_ids = [document_id for document_id in certificate_document_ids if document_id not in blocked_ids]
         certificate_documents = _resolve_certificate_documents_for_automation(
@@ -9129,10 +9135,6 @@ def run_autonomous_processing(
             )
             for item in type_failures:
                 _add_failed_notification_item(failed_notification_items, **item)
-        explicit_certificate_documents = [
-            document for document in certificate_documents if document.id in set(certificate_document_ids)
-        ]
-        manual_certificate_ids = {d.id for d in certificate_documents if automatic_ai_disabled(db,d)}
         if use_ai_intervention and openai_api_key:
             for certificate_index, certificate_document in enumerate(certificate_documents, start=1):
                 if automatic_ai_disabled(db, certificate_document):
@@ -9155,24 +9157,36 @@ def run_autonomous_processing(
                         f"{certificate_document.nome_file_originale}"
                     ),
                 )
+                read_certificate = partial(
+                    _get_supplier_certificate_ai_payload, db=db, supplier_key=template.supplier_key,
+                    certificate_document=certificate_document, openai_api_key=openai_api_key,
+                    certificate_ai_cache=certificate_ai_cache,
+                )
                 try:
-                    _run_retryable_processing_step(
-                        run=run,
-                        db=db,
-                        label=f"Lettura AI certificato {certificate_document.nome_file_originale}",
-                        operation=lambda certificate_document=certificate_document, template=template: _get_supplier_certificate_ai_payload(
-                            db=db,
-                            supplier_key=template.supplier_key,
-                            certificate_document=certificate_document,
-                            openai_api_key=openai_api_key,
-                            certificate_ai_cache=certificate_ai_cache,
-                        ),
-                    )
+                    try:
+                        _run_retryable_processing_step(
+                            run=run, db=db, label=f"Lettura AI certificato {certificate_document.nome_file_originale}",
+                            operation=read_certificate,
+                        )
+                    except HTTPException:
+                        if not certificate_ai_cache.get(certificate_document.id, {}).get("_reuse_persistence_pending"):
+                            raise
+                        # The reuse layer retries the write from memory without a second AI call.
+                        read_certificate()
                 except HTTPException as exc:
+                    # Do not let a later stage read the failed certificate again
+                    # and abort the entire upload. Historical rows are read-only.
+                    blocked_ids.add(certificate_document.id)
+                    if certificate_document.id in explicit_ids:
+                        certificate_document.stato_elaborazione = "errore"
+                        db.add(certificate_document)
+                    reason = f"Lettura AI certificato non riuscita: {exc.detail}"
+                    if isinstance(exc, ImpolMaskReviewRequired) and certificate_document.id in explicit_ids:
+                        reason += " Usare il fallback manuale per questo certificato."
                     _add_failed_notification_item(
                         failed_notification_items,
                         file_name=certificate_document.nome_file_originale,
-                        reason=f"Lettura AI certificato non riuscita: {exc.detail}",
+                        reason=reason,
                     )
                     _save_run(
                         db,
@@ -9182,6 +9196,9 @@ def run_autonomous_processing(
                             f"Lettura AI certificato non riuscita su {certificate_document.nome_file_originale}, continuo"
                         ),
                     )
+        certificate_documents = [d for d in certificate_documents if d.id not in blocked_ids]
+        explicit_certificate_documents = [d for d in certificate_documents if d.id in explicit_ids]
+        manual_certificate_ids = {d.id for d in certificate_documents if automatic_ai_disabled(db, d)}
         total_target_rows = 0
         for ddt_index, ddt_document in enumerate(ddt_documents, start=1):
             if automatic_ai_disabled(db, ddt_document):
@@ -9198,7 +9215,9 @@ def run_autonomous_processing(
             candidate_count = len(plan.row_split_candidates)
             total_target_rows += candidate_count if candidate_count else 1
         total_target_rows += len(explicit_certificate_documents)
-        _save_run(db, run, totale_documenti_certificato=len(certificate_documents), totale_righe_target=total_target_rows)
+        archive_count = len(certificate_documents) - len(explicit_certificate_documents)
+        _save_run(db, run, totale_documenti_certificato=len(certificate_document_ids) + archive_count,
+                  totale_righe_target=total_target_rows)
 
         for index, ddt_document in enumerate(ddt_documents, start=1):
             _save_run(
@@ -9367,7 +9386,7 @@ def run_autonomous_processing(
                         _save_run(db, run, match_proposti=run.match_proposti + 1)
                         row = get_acquisition_row(db, row.id)
 
-                    if row.document_certificato_id is not None:
+                    if row.document_certificato_id is not None and row.document_certificato_id not in blocked_ids:
                         if not _block_has_confirmed_values(db, row.id, "chimica"):
                             _save_run(
                                 db,
@@ -9524,10 +9543,11 @@ def run_autonomous_processing(
             run,
             stato="completato",
             fase_corrente="completato",
-            messaggio_corrente=("Compilazione completata con documenti Leichtmetall da verificare. Consultare il riepilogo errori."
-                               if db.info.get(TYPE_GUARD_BLOCKED_KEY) else "Compilazione automatica completata. Ora puo intervenire quality."),
-            ultimo_errore=(" | ".join(item["reason"] for item in failed_notification_items)
-                           if db.info.get(TYPE_GUARD_BLOCKED_KEY) else run.ultimo_errore),
+            messaggio_corrente=("Compilazione completata con documenti da verificare. Consultare il riepilogo errori."
+                               if failed_notification_items else "Compilazione automatica completata. Ora puo intervenire quality."),
+            # Only unresolved failures belong in the final report, not a
+            # transient error left on the progress display by a successful retry.
+            ultimo_errore=_failed_document_summary(failed_notification_items) or None,
             righe_create=final_row_count,
             righe_processate=final_row_count,
             totale_righe_target=final_row_count,
@@ -9540,7 +9560,7 @@ def run_autonomous_processing(
         _set_documents_processing_state(
             db,
             [document_id for document_id in [*ddt_document_ids, *certificate_document_ids]
-             if document_id not in db.info.get(TYPE_GUARD_BLOCKED_KEY, set())],
+             if document_id not in blocked_ids],
             stato_elaborazione="indicizzato",
         )
         _promote_documents_to_persistent(db, [*ddt_document_ids, *certificate_document_ids])
@@ -9548,7 +9568,7 @@ def run_autonomous_processing(
             batch = db.get(AcquisitionUploadBatch, resolved_upload_batch_id)
             if batch is not None:
                 batch.status = "completato"
-                batch.message = "Assistente AI completato"
+                batch.message = run.messaggio_corrente if failed_notification_items else "Assistente AI completato"
                 db.add(batch)
                 db.commit()
         _send_autonomous_run_notification(
@@ -17559,6 +17579,10 @@ def _save_run(
     **updates: object,
 ) -> AutonomousProcessingRun:
     for field_name, value in updates.items():
+        # A valid filename can itself fill the progress column. Preserve
+        # the full name and error in current_document_name and ultimo_errore.
+        if field_name == "messaggio_corrente" and isinstance(value, str):
+            value = value[:255]
         setattr(run, field_name, value)
     db.add(run)
     db.commit()
@@ -22369,9 +22393,8 @@ def _build_certificate_safe_crops(
         if specialized:
             return specialized
     if supplier_key == "impol":
-        specialized = _build_impol_certificate_safe_crops(pages)
-        if specialized:
-            return specialized
+        # A generic crop is never a substitute for the Impol privacy mask.
+        return _build_impol_certificate_safe_crops(pages)
     if supplier_key == "metalba":
         specialized = _build_metalba_certificate_safe_crops(pages)
         if specialized:
@@ -22783,7 +22806,11 @@ def _build_impol_certificate_safe_crops(
 
 
 def _build_impol_certificate_masked_page(image: Image.Image) -> Image.Image:
-    return _mask_impol_certificate(image, _extract_ocr_word_blocks(image))
+    try:
+        words = _extract_ocr_word_blocks(image)
+    except pytesseract.TesseractError as exc:
+        raise ImpolMaskReviewRequired("OCR non disponibile") from exc
+    return _mask_impol_certificate(image, words)
 
 
 def _build_metalba_certificate_safe_crops(
@@ -24858,31 +24885,20 @@ def _get_impol_certificate_ai_payload(
     if not certificate_document.pages:
         certificate_document = _index_document_from_path(db, certificate_document)
     certificate_document = _ensure_document_page_images(db, certificate_document)
-    if not _document_has_image_pages(certificate_document):
-        empty_payload = {
-            "match_values": {},
-            "supplier_fields": {},
-            "chemistry": {},
-            "properties": {},
-            "notes": {},
-        }
-        if certificate_ai_cache is not None:
-            certificate_ai_cache[certificate_document.id] = empty_payload
-        return empty_payload
+    pages = certificate_document.pages
+    expected = certificate_document.numero_pagine or len(pages)
+    if (not pages or len(pages) != expected
+            or {p.numero_pagina for p in pages} != set(range(1, expected + 1))
+            or any(not p.immagine_pagina_storage_key for p in pages)):
+        raise ImpolMaskReviewRequired("una o più pagine non disponibili")
 
-    crops = _build_certificate_safe_crops(certificate_document.pages, supplier_key="impol")
+    try:
+        crops = _build_certificate_safe_crops(pages, supplier_key="impol")
+    except Image.UnidentifiedImageError as exc:
+        raise ImpolMaskReviewRequired("immagine della pagina non leggibile") from exc
     page_images = _select_impol_certificate_document_images(crops)
-    if not page_images:
-        empty_payload = {
-            "match_values": {},
-            "supplier_fields": {},
-            "chemistry": {},
-            "properties": {},
-            "notes": {},
-        }
-        if certificate_ai_cache is not None:
-            certificate_ai_cache[certificate_document.id] = empty_payload
-        return empty_payload
+    if len(page_images) != expected:
+        raise ImpolMaskReviewRequired("mascheramento incompleto")
 
     raw_payload = _extract_impol_certificate_payload_from_openai(
         page_images,

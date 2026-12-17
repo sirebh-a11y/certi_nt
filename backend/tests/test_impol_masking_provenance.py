@@ -1,5 +1,6 @@
 import copy
 import unittest
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
@@ -119,6 +120,91 @@ class ImpolMaskTest(unittest.TestCase):
             with self.assertRaises(ImpolMaskReviewRequired) as caught:
                 mask_certificate(im,invalid)
             self.assertFalse(s._is_retryable_processing_error(caught.exception))
+
+    def test_title_only_retry_keeps_the_exact_original_mask_and_order_fields(self):
+        im, words = self.sample()
+        with patch.object(s.pytesseract, 'image_to_string',
+                          return_value="INSPECTION CERTIFICATE\nEN 10204/3.1\nNo. 31487") as retry:
+            normal = mask_certificate(im, words)
+            retry.assert_not_called()
+            for missing in (1, 2):
+                recovered = mask_certificate(im, words[missing:])
+                self.assertEqual(normal.tobytes(), recovered.tobytes())
+                self.assertEqual(recovered.getpixel((800, 390)), im.getpixel((800, 390)))
+            self.assertEqual(retry.call_count, 2)
+            self.assertLess(retry.call_args.args[0].height, im.height / 10)
+            self.assertEqual(retry.call_args.kwargs['config'], '--psm 6')
+
+    def test_31487_two_rows_of_order_labels_and_signature_panel(self):
+        # Reproduce the full-page OCR geometry without storing a customer scan.
+        im = Image.new('RGB', (2481, 3508), 'white')
+        draw = ImageDraw.Draw(im)
+        words = []
+        for label, x, y in (('NO.', 988, 206), ('CUSTOMER', 74, 696), ('SUPPLIER', 1531, 696),
+                            ('CUSTOMER', 74, 751), ('SUPPLIER', 1531, 751), ('GROUP', 74, 2695),
+                            ('GROUP', 1296, 2695), ('QUALITY', 190, 2781), ('DIRECTOR', 1440, 2781),
+                            ('REQUIREMENTS', 230, 3202), ('REGISTER', 190, 3300), ('DAVCNA', 450, 3350)):
+            words.append(dict(text=label, left=x, right=x+140, top=y, bottom=y+30))
+            draw.rectangle((x, y, x+140, y+30), fill='gray')
+        draw.rectangle((100, 360, 800, 570), fill='gray')
+        draw.rectangle((1700, 110, 2300, 400), fill='gray')
+        with patch.object(s.pytesseract, 'image_to_string',
+                          return_value='INSPECTION CERTIFICATE EN 10204/3.1\nNo. 31487'):
+            masked = mask_certificate(im, words)
+        for xy in [(110, 390), (1900, 175), (100, 2700), (1450, 2800), (460, 3355)]:
+            self.assertEqual(masked.getpixel(xy), (0, 0, 0))
+        for xy in [(990, 210), (80, 700), (1540, 700), (80, 760), (1540, 760), (240, 3210)]:
+            self.assertEqual(masked.getpixel(xy), im.getpixel(xy))
+
+    def test_retry_cannot_guess_layout_or_bypass_footer_and_signature_guards(self):
+        im, words = self.sample()
+        no_title = words[2:]
+        with patch.object(s.pytesseract, 'image_to_string', return_value='INSPECTION CERTIFICATE') as retry:
+            for invalid in (no_title[1:], [w for w in no_title if w['text'] != 'CUSTOMER'],
+                            [dict(w, left=100) if w['text'] == 'SUPPLIER' else w for w in no_title],
+                            [dict(w, top=394) if w['text'] == 'CUSTOMER' else w for w in no_title]):
+                with self.assertRaises(ImpolMaskReviewRequired):
+                    mask_certificate(im, invalid)
+            retry.assert_not_called()
+            for invalid in ([w for w in no_title if w['text'] != 'DAVCNA'],
+                            no_title + [dict(words[0], text='GROUP', top=1200, bottom=1215)]):
+                with self.assertRaises(ImpolMaskReviewRequired):
+                    mask_certificate(im, invalid)
+            self.assertEqual(retry.call_count, 2)
+
+    def test_ocr_failure_or_unproven_title_never_releases_image(self):
+        im, words = self.sample()
+        for result in ('CERTIFICATE', 'NO INSPECTION CERTIFICATE', '', OSError('ocr')):
+            with patch.object(s.pytesseract, 'image_to_string', side_effect=[result]), \
+                    self.assertRaises(ImpolMaskReviewRequired):
+                mask_certificate(im, words[2:])
+        with patch.object(s, '_extract_ocr_word_blocks', side_effect=s.pytesseract.TesseractError(1, 'ocr')), \
+                self.assertRaises(ImpolMaskReviewRequired):
+            s._build_impol_certificate_masked_page(im)
+
+    def test_incomplete_or_unmasked_multipage_certificate_never_reaches_ai(self):
+        first = NS(id=11, numero_pagina=1, immagine_pagina_storage_key='1.png')
+        second = NS(id=12, numero_pagina=2, immagine_pagina_storage_key='2.png')
+        cache = {}
+        doc = NS(id=5, numero_pagine=2, pages=[first])
+        with patch.object(s, '_ensure_document_page_images', return_value=doc), \
+                patch.object(s, '_build_impol_certificate_safe_crops') as crops, \
+                patch.object(s, '_extract_impol_certificate_payload_from_openai') as ai:
+            for pages in ([first], [first, first], [first, NS(numero_pagina=2, immagine_pagina_storage_key=None)]):
+                doc.pages = pages
+                with self.assertRaises(ImpolMaskReviewRequired):
+                    s._get_impol_certificate_ai_payload.__wrapped__(None, certificate_document=doc,
+                        openai_api_key='unused', certificate_ai_cache=cache)
+            crops.assert_not_called()
+            doc.pages = [first, second]
+            crops.side_effect = [{}, {'p1': {'page_number': 1}}, ImpolMaskReviewRequired('pagina 2'),
+                                 Image.UnidentifiedImageError('bad scan')]
+            for _ in range(4):
+                with self.assertRaises(ImpolMaskReviewRequired):
+                    s._get_impol_certificate_ai_payload.__wrapped__(None, certificate_document=doc,
+                        openai_api_key='unused', certificate_ai_cache=cache)
+            ai.assert_not_called()
+            self.assertEqual(cache, {})
 
     def test_high_header_and_low_signature_panel_preserve_conformity(self):
         im,words=self.sample()

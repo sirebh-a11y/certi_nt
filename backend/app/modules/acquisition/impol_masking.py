@@ -5,6 +5,7 @@ stop before AI; original images are never modified. DDT masks are independent.
 """
 import re
 
+import pytesseract
 from fastapi import HTTPException
 from PIL import ImageDraw
 
@@ -18,18 +19,42 @@ def token(word):
     return re.sub(r"[^A-Z0-9]", "", str(word.get("text", "")).upper())
 
 
+def _recover_title(image, orders, number):
+    """Impol 31487: page segmentation can skip the title, not the order fields.
+
+    Only retry on the known two-column layout. Never use crop coordinates
+    for masking or replace any words of the original page OCR.
+    """
+    w, h = image.size
+    if not number or not any(
+        token(left) == "CUSTOMER" and left["left"] < w * .32
+        and token(right) == "SUPPLIER" and right["left"] > w * .5
+        and abs(left["top"] - right["top"]) < h * .008
+        for left in orders for right in orders
+    ):
+        return False
+    box = (round(w * .15), round(h * .018), round(w * .645), round(h * .086))
+    try:
+        title = pytesseract.image_to_string(image.crop(box), lang="eng+ita+deu", config="--psm 6")
+    except (OSError, pytesseract.TesseractError):
+        return False
+    return bool(re.search(r"(?im)^[ \t]*INSPECTION[ \t]+CERTIFICATE\b", title))
+
+
 def mask_certificate(image, words):
     masked = image.convert("RGB").copy()
     w, h = masked.size
     pad = max(2, round(w / 400))
     if not words:
         raise ImpolMaskReviewRequired("OCR non disponibile")
-    title = [v for v in words if token(v) in {"INSPECTION", "CERTIFICATE"} and v["top"] < h * .14]
+    title = {token(v) for v in words if v["top"] < h * .14}
     orders = [v for v in words if token(v) in {"CUSTOMER", "SUPPLIER"} and h * .18 < v["top"] < h * .29]
-    if len(title) < 2 or len(orders) < 2:
-        raise ImpolMaskReviewRequired("intestazione o confine dei campi ordine non riconosciuti")
+    if len(orders) < 2:
+        raise ImpolMaskReviewRequired("confine dei campi ordine non riconosciuto")
     order_top = min(v["top"] for v in orders)
     number = [v for v in words if token(v) == "NO" and w * .32 < v["left"] < w * .58 and h * .025 < v["top"] < h * .14]
+    if not {"INSPECTION", "CERTIFICATE"} <= title and not _recover_title(image, orders, number):
+        raise ImpolMaskReviewRequired("intestazione del certificato non riconosciuta")
     customer_top = max((v["bottom"] for v in number), default=h * .10) + pad * 2
     if customer_top >= order_top - pad * 4:
         raise ImpolMaskReviewRequired("confini dell'intestazione sovrapposti")
