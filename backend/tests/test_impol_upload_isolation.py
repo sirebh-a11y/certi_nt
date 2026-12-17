@@ -2,6 +2,8 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace as NS
@@ -16,6 +18,7 @@ from app.core.departments.models import Department  # noqa: F401
 from app.core.users.models import User  # noqa: F401
 from app.modules.notes.models import AcquisitionRowNoteTemplate, NoteTemplate  # noqa: F401
 from app.modules.suppliers.models import Supplier
+from app.modules.document_reader.schemas import ReaderRowSplitCandidateResponse
 from app.modules.acquisition import service as s, certificate_ai_reuse as reuse
 from app.modules.acquisition.models import (
     AcquisitionRow, AcquisitionUploadBatch, AutonomousProcessingRun, Document, DocumentPage,
@@ -77,16 +80,17 @@ class ImpolUploadTest(unittest.TestCase):
         db.commit()
         return [row], 1
 
-    def process(self):
-        run = AutonomousProcessingRun(upload_batch_id="impol")
-        self.db.add(run)
-        self.db.commit()
-        run_id = run.id
+    def process(self, batch_id="impol", prepare=None, run_id=None):
+        if run_id is None:
+            run = AutonomousProcessingRun(upload_batch_id=batch_id)
+            self.db.add(run)
+            self.db.commit()
+            run_id = run.id
         with ExitStack() as stack:
             def replace(name, **kwargs):
                 return stack.enter_context(patch.object(s, name, **kwargs))
             replace("SessionLocal", side_effect=self.sessions)
-            replace("prepare_document_for_reader", side_effect=lambda db, doc: doc)
+            replace("prepare_document_for_reader", side_effect=prepare or (lambda db, doc: doc))
             replace("build_document_row_split_plan", return_value=NS(row_split_candidates=[]))
             replace("_ensure_autonomous_rows_with_ai", side_effect=self.ddt_rows)
             replace("_build_impol_certificate_safe_crops", side_effect=self.crops)
@@ -104,6 +108,209 @@ class ImpolUploadTest(unittest.TestCase):
         self.assertTrue(notify.call_args.kwargs["success"])
         self.failures = notify.call_args.kwargs["failed_items"]
         return result
+
+    def retry_upload(self, doc_id, batch_id="retry", **overrides):
+        name = self.db.get(Document, doc_id).nome_file_originale
+        args = dict(tipo_documento="certificato", fornitore_id=5, actor_id=None,
+                    actor_email="test@example.invalid", upload_batch_id=batch_id,
+                    uploaded_files=[UploadFile(filename=name, file=io.BytesIO(name.encode()))])
+        with patch.object(s, "get_document_file_path", return_value=NS(read_bytes=lambda: name.encode())), \
+                patch.object(s, "_document_storage_root", side_effect=AssertionError("unexpected file write")):
+            return s.upload_documents_batch(self.db, **{**args, **overrides})
+
+    def failed_read(self):
+        bad = self.doc(31487)
+        with patch.object(self, "extract", side_effect=s.HTTPException(502, "Impol certificate AI extraction request failed")), \
+                patch.object(s.time, "sleep") as pause:
+            result = self.process()
+        self.assertIn("Ricaricare solo questo certificato", result.ultimo_errore)
+        self.assertEqual(self.masked, [bad, bad, bad])
+        self.assertEqual(pause.call_count, 2)
+        return bad
+
+    def test_explicit_retry_same_document_once_no_second_copy(self):
+        bad = self.failed_read()
+        retry = self.retry_upload(bad)
+        self.assertEqual([x.id for x in retry.uploaded], [bad], retry.failed)
+        self.assertEqual(s.get_current_upload_batch(self.db, actor_id=None).items[0].id, bad)
+        self.assertEqual(self.retry_upload(bad, "parallel").failed_count, 1)
+        with self.assertRaises(s.HTTPException) as err:
+            name = "CQF_31487.pdf"
+            s.upload_or_reuse_manual_document(self.db, tipo_documento="certificato", fornitore_id=5,
+                actor_id=None, actor_email="test@example.invalid",
+                uploaded_file=UploadFile(filename=name, file=io.BytesIO(name.encode())))
+        self.assertEqual(err.exception.status_code, 409)
+        self.assertIsNone(self.process("retry").ultimo_errore)
+        self.assertEqual(self.ai, [bad])
+        self.assertEqual(self.db.query(Document).count(), 1)
+        self.assertEqual(self.db.query(AcquisitionRow).one().document_certificato_id, bad)
+        self.assertEqual(self.retry_upload(bad, "again").failed_count, 1)
+
+    def test_discard_retry_keeps_original_and_pages(self):
+        bad = self.failed_read()
+        page_id = self.db.query(DocumentPage).one().id
+        self.assertEqual(self.retry_upload(bad).uploaded_count, 1)
+        with patch.object(s, "_delete_storage_key_if_present") as delete:
+            s.discard_current_upload_batch(self.db, actor_id=None)
+            delete.assert_not_called()
+        self.assertEqual(self.db.query(DocumentPage).one().id, page_id)
+        self.assertEqual(self.db.get(Document, bad).stato_elaborazione, "errore")
+        self.assertIsNone(self.db.get(Document, bad).upload_batch_id)
+        self.assertEqual(self.retry_upload(bad, "fresh").uploaded_count, 1)
+
+    def test_reserved_run_accepts_retry_before_any_files_arrive(self):
+        bad = self.failed_read()
+        with patch.object(s, "get_effective_email_settings", return_value=NS(acquisition_notification_admin_email=None)), \
+                patch.object(s.log_service, "record"):
+            reserved = s.start_autonomous_run(self.db, actor_id=None, actor_email="test@example.invalid",
+                payload=s.AutonomousRunStartRequest(upload_batch_id="new", expected_upload_document_count=1))
+        self.assertEqual(reserved.upload_batch_id, "new")
+        self.assertEqual(self.retry_upload(bad, "new").uploaded_count, 1)
+        finished = self.process(run_id=reserved.id)
+        self.assertIsNone(finished.ultimo_errore)
+        self.assertEqual(s.serialize_autonomous_run(finished).upload_batch_id, "new")
+        self.assertIsNone(s.get_current_upload_batch(self.db, actor_id=None).upload_batch_id)
+        self.assertEqual(self.ai, [bad])
+
+    def test_resubmitted_certificate_matches_waiting_ddt_without_rereading_or_forcing_weight(self):
+        self.ddt_rows = s._ensure_autonomous_rows_with_ai
+        ddts = [self.doc(n, "ddt") for n in (31486, 31482)]
+        certs = [self.doc(n) for n in (31486, 31482)]
+        def candidates(**kwargs):
+            number = kwargs["ddt_document"].nome_file_originale[:5]
+            return [ReaderRowSplitCandidateResponse(
+                candidate_index=1, supplier_key="impol", ddt_number=number + "-11", cdq=number,
+                customer_order_no=number, lega="6082", diametro="60", colata="A" + number,
+                peso_netto="12220" if number == "31482" else "1000",
+            )]
+        with patch.object(s, "_extract_supplier_ddt_row_groups_with_vision", side_effect=candidates) as read, \
+                patch.object(self, "extract", side_effect=s.HTTPException(502, "Impol certificate AI extraction request failed")), \
+                patch.object(s.time, "sleep"):
+            self.process()
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(self.db.query(AcquisitionRow).count(), 2)
+        for doc_id in certs:
+            self.assertEqual(self.retry_upload(doc_id).uploaded_count, 1)
+        with patch.object(s, "_extract_supplier_ddt_row_groups_with_vision", side_effect=AssertionError("DDT reread")):
+            self.assertIsNone(self.process("retry").ultimo_errore)
+        self.assertCountEqual(self.ai, certs)
+        self.assertCountEqual(
+            [(r.document_ddt_id, r.document_certificato_id, r.peso) for r in self.db.query(AcquisitionRow)],
+            [(ddts[0], certs[0], "1000"), (ddts[1], None, "12220"), (None, certs[1], "13492")],
+        )
+
+    def test_retry_cannot_override_user_supplier_type_links_or_manual_data(self):
+        bad = self.failed_read()
+        self.db.add(Supplier(id=6, ragione_sociale="Metalba"))
+        self.db.commit()
+        for i, overrides in enumerate((dict(actor_id=7), dict(fornitore_id=6), dict(tipo_documento="ddt"))):
+            self.assertEqual(self.retry_upload(bad, f"foreign{i}", **overrides).failed_count, 1)
+        self.db.add(AcquisitionRow(document_certificato_id=bad, fornitore_id=5))
+        self.db.flush()
+        self.assertTrue(s._has_document_links(self.db, self.db.get(Document, bad)))
+        self.db.rollback()
+        s.mark_manual_entry(self.db, self.db.get(Document, bad), actor_id=None)
+        self.db.commit()
+        self.assertEqual(self.retry_upload(bad, "manual").failed_count, 1)
+        self.assertIsNone(self.db.get(Document, bad).upload_batch_id)
+        self.assertEqual(self.ai, [])
+
+    def test_mask_stop_after_network_error_disables_further_reupload(self):
+        bad = self.failed_read()
+        self.assertEqual(self.retry_upload(bad).uploaded_count, 1)
+        self.blocked.add(bad)
+        result = self.process("retry")
+        self.assertIn("fallback manuale", result.ultimo_errore)
+        self.assertNotIn("Ricaricare", result.ultimo_errore)
+        self.assertEqual(self.retry_upload(bad, "blocked").failed_count, 1)
+        self.assertEqual(self.ai, [])
+
+    def test_wrapped_authentication_error_is_not_a_timeout(self):
+        bad = self.doc(31487)
+        def denied(*args, **kwargs):
+            raise s.HTTPException(502, "AI extraction request failed") from s.HTTPException(401, "credentials")
+        with patch.object(self, "extract", side_effect=denied), patch.object(s.time, "sleep") as pause:
+            result = self.process()
+        pause.assert_not_called()
+        self.assertEqual(self.masked, [bad])
+        self.assertNotIn("Ricaricare", result.ultimo_errore)
+
+    def test_bad_ai_shapes_or_no_usable_reading_leave_good_document_alone(self):
+        broken = {self.doc(31480): None, self.doc(31481): "{}", self.doc(31482): '{"core":[{"a":1}]}',
+                  self.doc(31483): '{"mechanical_raw":{"measured_rows":[12]}}', self.doc(31484): '{"core":{}}'}
+        good = self.doc(31486)
+        extract = self.extract
+        def invalid(images, **kwargs):
+            doc_id = self.db.get(DocumentPage, images["p1"]["page_id"]).document_id
+            if doc_id in broken:
+                return s._parse_openai_json_payload_for_certificate_bundle(broken[doc_id])
+            return extract(images, **kwargs)
+        with patch.object(self, "extract", side_effect=invalid), patch.object(s.time, "sleep"):
+            self.process()
+        self.assertEqual(self.ai, [good])
+        self.assertEqual(self.db.query(AcquisitionRow).one().document_certificato_id, good)
+        self.assertEqual(len(self.failures), len(broken))
+        for doc_id in broken:
+            self.assertEqual(self.db.get(Document, doc_id).stato_elaborazione, "errore")
+
+    def test_broken_png_and_failed_ddt_preparation_do_not_abort_good_pair(self):
+        ddt = self.doc(31486, "ddt")
+        bad_ddt = self.doc(31485, "ddt")
+        bad, good = self.doc(31487), self.doc(31486)
+        real_crops, fake_crops = s._build_impol_certificate_safe_crops, self.crops
+        data = io.BytesIO()
+        s.Image.new("RGB", (800, 1100), "white").save(data, format="PNG")
+        damaged = data.getvalue()[:len(data.getvalue()) // 3]
+        def scan(pages):
+            if pages[0].document_id == bad:
+                with patch.object(s, "get_document_page_image_path", return_value=io.BytesIO(damaged)):
+                    return real_crops(pages)
+            return fake_crops(pages)
+        def prepare(db, doc):
+            if doc.id == bad_ddt:
+                s._open_reader_image(io.BytesIO(b"not an image"))
+            return doc
+        with patch.object(self, "crops", side_effect=scan):
+            self.process(prepare=prepare)
+        self.assertEqual(self.ai, [good])
+        self.assertEqual(len(self.failures), 2)
+        row = self.db.query(AcquisitionRow).one()
+        self.assertEqual((row.document_ddt_id, row.document_certificato_id), (ddt, good))
+        for doc_id in (bad, bad_ddt):
+            self.assertEqual(self.db.get(Document, doc_id).stato_elaborazione, "errore")
+        with patch.object(s.Image, "open", side_effect=PermissionError(13, "permission denied")):
+            with self.assertRaises(PermissionError):
+                s._open_reader_image("unavailable")
+
+    def test_unrecognised_supplier_unreadable_only_at_final_preparation(self):
+        broken, good = self.doc(31487), self.doc(31486)
+        self.db.get(Document, broken).fornitore_id = None
+        self.db.commit()
+        def prepare(db, doc):
+            if doc.id == broken:
+                raise s._UnreadablePage()
+            return doc
+        self.process(prepare=prepare)
+        self.assertEqual(len(self.failures), 1)
+        self.assertEqual(self.db.get(Document, broken).stato_elaborazione, "errore")
+        self.assertEqual(self.db.query(AcquisitionRow).one().document_certificato_id, good)
+
+    def test_invalid_upload_is_counted_once_and_never_queued_again(self):
+        good = self.doc(31486)
+        with TemporaryDirectory() as tmp, patch.object(s, "_document_storage_root", return_value=Path(tmp)):
+            result = s.upload_documents_batch(
+                self.db, actor_id=None, actor_email="test@example.invalid", tipo_documento="certificato",
+                fornitore_id=5, upload_batch_id="impol",
+                uploaded_files=[UploadFile(filename="invalid.pdf", file=io.BytesIO(b"not-a-pdf"))],
+            )
+            self.assertEqual(result.failed_count, 1)
+            self.assertIn("PDF non leggibile", result.failed[0].detail)
+            self.assertEqual(list(Path(tmp).rglob("*.pdf")), [])
+        self.assertEqual(self.db.query(Document).one().id, good)
+        self.assertEqual(s._documents_for_upload_batch(self.db, upload_batch_id="impol", actor_id=None), ([], [good]))
+        self.process()
+        self.assertEqual(len(self.failures), 1)
+        self.assertEqual(self.ai, [good])
 
     def test_mixed_batch_keeps_good_matches_and_rejects_wrong_weight(self):
         ddts = [self.doc(n, "ddt") for n in (31482, 31486, 31487)]

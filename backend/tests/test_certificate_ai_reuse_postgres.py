@@ -1,13 +1,16 @@
 """Opt-in PostgreSQL tests, strictly restricted to the disposable local DB."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import io
 import json
 import os
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi import UploadFile
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
@@ -67,6 +70,35 @@ class CertificateAiReusePostgresTest(unittest.TestCase):
             p=certificate_document.pages[0]
             return s._normalize_metalba_certificate_ai_payload({'page1':{'page_id':p.id,'page_number':1}},metalba_raw())
         return read
+
+    def test_only_one_batch_can_requeue_a_failed_certificate(self):
+        with self.Session() as db:
+            doc = db.get(Document, self.doc_id)
+            doc.stato_upload = "temporaneo"
+            doc.stato_elaborazione = "errore"
+            self.assertTrue(s._allow_certificate_retry(db, doc, actor_id=None))
+            doc.stato_upload = "persistente"
+            db.commit()
+        start = threading.Barrier(2)
+        def claim(batch):
+            with self.Session() as db:
+                # Both sessions saw the original error before either claimed it.
+                stale = db.get(Document, self.doc_id)
+                self.assertIsNone(stale.upload_batch_id)
+                start.wait(timeout=5)
+                return s.upload_documents_batch(
+                    db, actor_id=None, actor_email="test@example.invalid", tipo_documento="certificato",
+                    upload_batch_id=batch, uploaded_files=[UploadFile(filename="test.pdf", file=io.BytesIO(b"fixture"))],
+                )
+        with patch.object(s, "get_document_file_path") as path, ThreadPoolExecutor(max_workers=2) as pool:
+            path.return_value.read_bytes.return_value = b"fixture"
+            results = list(pool.map(claim, ("first", "second")))
+        self.assertCountEqual([r.uploaded_count for r in results], [1, 0])
+        winner = next(r for r in results if r.uploaded_count)
+        self.assertEqual(winner.uploaded[0].id, self.doc_id)
+        self.assertIn("duplicato", next(r for r in results if r.failed_count).failed[0].detail)
+        with self.Session() as db:
+            self.assertEqual(db.query(Document).one().upload_batch_id, winner.upload_batch_id)
 
     def test_two_sessions_only_one_extraction_and_no_open_transaction_on_lock(self):
         calls=[];guard=threading.Lock();reader=self.reader(calls,guard)

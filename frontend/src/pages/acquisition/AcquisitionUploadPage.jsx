@@ -44,7 +44,7 @@ function runStateLabel(run) {
     return "In corso";
   }
   if (run.stato === "completato") {
-    return "Completato";
+    return run.ultimo_errore ? "Completato con errori" : "Completato";
   }
   if (run.stato === "errore") {
     return "Errore";
@@ -56,7 +56,7 @@ function runStateClasses(run) {
   if (!run) {
     return "border-slate-200 bg-slate-50 text-slate-700";
   }
-  if (run.stato === "completato") {
+  if (run.stato === "completato" && !run.ultimo_errore) {
     return "border-emerald-200 bg-emerald-50 text-emerald-700";
   }
   if (run.stato === "errore") {
@@ -463,6 +463,22 @@ export default function AcquisitionUploadPage() {
       window.clearInterval(intervalId);
     };
   }, [currentRun, token]);
+
+  useEffect(() => {
+    // A reserved run can finish while the upload response is still in flight.
+    // Release only its closed batch, not files selected for the next upload.
+    const finishedId = currentRun?.upload_batch_id;
+    if (!finishedId || currentRun.stato !== "completato" || startingAiRun || processingDdt || processingCertificates) {
+      return;
+    }
+    const keepOtherBatches = (items) => items.filter((item) => item.upload_batch_id !== finishedId);
+    setSessionDdtDocuments(keepOtherBatches);
+    setSessionCertificateDocuments(keepOtherBatches);
+    if (uploadBatchId === finishedId) {
+      setUploadBatchId("");
+      setNotice("");
+    }
+  }, [currentRun?.upload_batch_id, currentRun?.stato, uploadBatchId, startingAiRun, processingDdt, processingCertificates]);
 
   useEffect(() => {
     if (!pendingAiStart || processingDdt || processingCertificates) {

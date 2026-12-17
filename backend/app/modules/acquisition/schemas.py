@@ -334,6 +334,7 @@ class AutonomousRunResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    upload_batch_id: str | None = None
     stato: AutomationRunState
     fase_corrente: str
     messaggio_corrente: str | None

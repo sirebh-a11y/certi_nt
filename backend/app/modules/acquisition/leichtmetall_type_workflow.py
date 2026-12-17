@@ -34,8 +34,12 @@ def is_leichtmetall(document):
 
 
 def can_retype(db, document):
-    if document.stato_upload != "temporaneo" or document.documento_padre_id is not None:
-        return False
+    return document.stato_upload == "temporaneo" and not has_document_links(db, document)
+
+
+def has_document_links(db, document):
+    if document.documento_padre_id is not None:
+        return True
     references = (
         (AcquisitionRow, or_(AcquisitionRow.document_ddt_id == document.id, AcquisitionRow.document_certificato_id == document.id)),
         (CertificateMatch, CertificateMatch.document_certificato_id == document.id),
@@ -44,7 +48,7 @@ def can_retype(db, document):
         (DocumentEvidence, (DocumentEvidence.document_id == document.id) & DocumentEvidence.acquisition_row_id.is_not(None)),
         (Document, Document.documento_padre_id == document.id),
     )
-    return not any(db.query(model.id).filter(condition).first() is not None for model, condition in references)
+    return any(db.query(model.id).filter(condition).first() is not None for model, condition in references)
 
 
 def record_check(db, document, *, initial_type, decision, checks, actor_id, reason=None):

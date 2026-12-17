@@ -110,6 +110,8 @@ def component_total(rows: list[dict]) -> str | None:
 
 
 def validate_reading_contract(text: str, expected_pages: set[int]) -> None:
+    if not isinstance(text, str):
+        raise DdtPackingReviewRequired("Risposta di lettura non valida.")
     raw = text.strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)

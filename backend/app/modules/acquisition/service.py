@@ -77,6 +77,7 @@ from app.modules.acquisition.leichtmetall_type_workflow import (
     BLOCKED_KEY as TYPE_GUARD_BLOCKED_KEY,
     blocked_row_ids as _type_guard_blocked_row_ids,
     can_retype as _can_retype_leichtmetall_document,
+    has_document_links as _has_document_links,
     EVIDENCE_TYPE as LEICHTMETALL_TYPE_EVIDENCE,
     preflight_documents as _preflight_leichtmetall_documents,
 )
@@ -469,6 +470,7 @@ def serialize_value_history(entry: AcquisitionValueHistory) -> AcquisitionValueH
 def serialize_autonomous_run(run: AutonomousProcessingRun) -> AutonomousRunResponse:
     return AutonomousRunResponse(
         id=run.id,
+        upload_batch_id=run.upload_batch_id,
         stato=run.stato,
         fase_corrente=run.fase_corrente,
         messaggio_corrente=run.messaggio_corrente,
@@ -662,6 +664,21 @@ def serialize_quality_row(row: AcquisitionRow) -> AcquisitionQualityRowResponse:
     )
 
 
+_CERTIFICATE_RETRY = "certificate_ai_retry"
+_CERTIFICATE_RETRY_USED = "certificate_ai_retry_used"
+
+
+def _pending_upload_clause():
+    # A retry belongs to a new batch, but its original is never temporary.
+    return (Document.stato_upload == "temporaneo") | (
+        (Document.stato_upload == "persistente")
+        & (Document.tipo_documento == "certificato")
+        # A run interrupted after claiming the retry must still be visible
+        # in its open batch, without granting a second parallel claim.
+        & Document.evidences.any(DocumentEvidence.tipo_evidenza.in_((_CERTIFICATE_RETRY, _CERTIFICATE_RETRY_USED)))
+    )
+
+
 def list_documents(
     db: Session,
     tipo_documento: str | None = None,
@@ -673,7 +690,7 @@ def list_documents(
     if upload_batch_id is None:
         query = query.filter(Document.stato_upload == "persistente")
     else:
-        query = query.filter((Document.stato_upload == "temporaneo") & (Document.upload_batch_id == upload_batch_id))
+        query = query.filter(_pending_upload_clause(), Document.upload_batch_id == upload_batch_id)
         if actor_id is not None:
             query = query.filter(Document.utente_upload_id == actor_id)
     if tipo_documento is not None:
@@ -6962,6 +6979,54 @@ def create_document(db: Session, payload: DocumentCreateRequest, actor_id: int, 
     return serialize_document(document)
 
 
+def _allow_certificate_retry(db, document, *, actor_id):
+    # Grant only for a failed new read, never for a historical, manually
+    # entered or already used document. Check again at the actual upload.
+    if (document.tipo_documento != "certificato" or document.utente_upload_id != actor_id
+            or document.origine_upload != "utente" or document.ai_extractions
+            or automatic_ai_disabled(db, document) or _has_document_links(db, document)):
+        return False
+    if document.stato_upload != "temporaneo" and not document.upload_batch_id:
+        return False
+    if not any(e.tipo_evidenza == _CERTIFICATE_RETRY for e in document.evidences):
+        db.add(DocumentEvidence(
+            document_id=document.id, blocco="documento", tipo_evidenza=_CERTIFICATE_RETRY,
+            metodo_estrazione="sistema", mascherato=True, utente_creazione_id=actor_id,
+            testo_grezzo=document.hash_file,
+        ))
+    return True
+
+
+def _lock_upload_document(db, document_id):
+    return (db.query(Document).filter(Document.id == document_id)
+            .populate_existing().with_for_update(of=Document).one())
+
+
+def _requeue_failed_certificate(db, document, *, actor_id, fornitore_id, upload_batch_id, file_hash):
+    document = _lock_upload_document(db, document.id)
+    if (document.stato_upload != "persistente" or document.upload_batch_id is not None
+            or document.tipo_documento != "certificato" or document.stato_elaborazione != "errore"
+            or document.utente_upload_id != actor_id or document.origine_upload != "utente"
+            or document.hash_file != file_hash or fornitore_id not in (None, document.fornitore_id)
+            or not any(e.tipo_evidenza == _CERTIFICATE_RETRY and e.testo_grezzo == file_hash
+                       for e in document.evidences)
+            or document.ai_extractions or automatic_ai_disabled(db, document)
+            or _has_document_links(db, document)):
+        return None
+    _ensure_documents_not_used_by_other_active_run(db, document_ids={document.id})
+    batch_id = (_normalize_upload_batch_id(upload_batch_id)
+                or _get_latest_temporary_upload_batch_id(db, actor_id=actor_id) or uuid4().hex)
+    batch = db.get(AcquisitionUploadBatch, batch_id)
+    if batch and (batch.actor_id not in (None, actor_id) or batch.status not in {"aperto", "uploading", "avvio_ai_prenotato"}):
+        raise HTTPException(409, "Batch non disponibile per riprovare la lettura.")
+    if hashlib.sha256(get_document_file_path(document).read_bytes()).hexdigest() != file_hash:
+        raise HTTPException(409, "Il documento salvato non corrisponde al file caricato.")
+    document.upload_batch_id = batch_id
+    document.stato_elaborazione = "caricato"
+    db.commit()
+    return serialize_document(document)
+
+
 def upload_document(
     db: Session,
     *,
@@ -6989,6 +7054,14 @@ def upload_document(
     file_hash = hashlib.sha256(file_bytes).hexdigest()
     persistent_duplicate = _find_persistent_duplicate_document(db, file_hash=file_hash)
     if persistent_duplicate is not None:
+        if (tipo_documento == "certificato" and documento_padre_id is None and origine_upload == "utente"
+                and persistent_duplicate.stato_elaborazione == "errore"):
+            retry = _requeue_failed_certificate(
+                db, persistent_duplicate, actor_id=actor_id, fornitore_id=fornitore_id,
+                upload_batch_id=upload_batch_id, file_hash=file_hash,
+            )
+            if retry is not None:
+                return retry
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"File duplicato: contenuto gia presente come documento persistente #{persistent_duplicate.id}",
@@ -6997,6 +7070,7 @@ def upload_document(
     temporary_duplicate = _find_temporary_duplicate_document_for_user(db, actor_id=actor_id, file_hash=file_hash)
     if temporary_duplicate is not None:
         if (temporary_duplicate.stato_elaborazione or "").lower() == "errore":
+            _ensure_documents_not_used_by_other_active_run(db, document_ids={temporary_duplicate.id})
             _delete_temporary_documents_by_ids(db, actor_id=actor_id, document_ids=[temporary_duplicate.id])
         else:
             temporary_duplicate = _apply_document_identity_detection(db, temporary_duplicate)
@@ -7030,7 +7104,13 @@ def upload_document(
     db.commit()
     db.refresh(document)
     if _is_pdf_document(document, uploaded_file.content_type):
-        document = prepare_document_for_reader(db, document)
+        try:
+            document = prepare_document_for_reader(db, document)
+        except _UnreadableDocument:
+            # Only this freshly created, rejected temporary upload. Otherwise
+            # it would count both as a rejected file and as a ready document.
+            _delete_temporary_documents_by_ids(db, actor_id=actor_id, document_ids=[document.id])
+            raise
     document = _apply_document_identity_detection(db, document)
     log_service.record("acquisition", f"Document uploaded: {document.nome_file_originale}", actor_email)
     return serialize_document(document)
@@ -7057,7 +7137,7 @@ def upload_documents_batch(
         document.id
         for document in db.query(Document.id)
         .filter(
-            Document.stato_upload == "temporaneo",
+            _pending_upload_clause(),
             Document.upload_batch_id == resolved_upload_batch_id,
             Document.utente_upload_id == actor_id,
         )
@@ -7152,6 +7232,10 @@ def upload_or_reuse_manual_document(
 
     if duplicate is not None:
         document = duplicate
+        if document.stato_upload == "persistente" and (document.stato_elaborazione == "errore" or document.upload_batch_id):
+            document = _lock_upload_document(db, duplicate.id)
+        if document.stato_upload == "persistente" and document.upload_batch_id is not None:
+            raise HTTPException(409, "Lettura già prenotata: attendere la fine o annullare il caricamento.")
         if document.tipo_documento != tipo_documento:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -8891,9 +8975,18 @@ def _error_detail_text(exc: Exception) -> str:
     return str(exc)
 
 
-def _is_retryable_processing_error(exc: Exception) -> bool:
+def _is_retryable_processing_error(exc: Exception, *, certificate_read: bool = False) -> bool:
     if isinstance(exc, (DocumentTypeReviewRequired, ImpolMaskReviewRequired, MetalbaPackingReviewRequired, DdtPackingReviewRequired)):
         return False
+    if certificate_read and isinstance(exc, HTTPException):
+        # The supplier adapters wrap SDK errors in a 502, often without
+        # "timeout" or the original status in the message. Respect an
+        # underlying permanent rejection (credentials, permissions, etc.).
+        code = getattr(exc.__cause__, "status_code", None) or exc.status_code
+        if code in {408, 429, 500, 502, 503, 504}:
+            return True
+        if 400 <= code < 500:
+            return False
     text_value = _error_detail_text(exc).lower()
     retryable_tokens = (
         "timeout",
@@ -8939,6 +9032,7 @@ def _run_retryable_processing_step(
     label: str,
     operation,
     max_retries: int = 2,
+    certificate_read: bool = False,
 ):
     attempts = max_retries + 1
     last_error: Exception | None = None
@@ -8947,7 +9041,7 @@ def _run_retryable_processing_step(
             return operation()
         except Exception as exc:
             last_error = exc
-            if attempt >= attempts or not _is_retryable_processing_error(exc):
+            if attempt >= attempts or not _is_retryable_processing_error(exc, certificate_read=certificate_read):
                 raise
             _save_run(
                 db,
@@ -9147,6 +9241,13 @@ def run_autonomous_processing(
                 )
                 if template is None or not _supplier_supports_ai_vision_pipeline(template.supplier_key):
                     continue
+                # Consume the permission together with the progress commit,
+                # before calling the reader. A new privacy stop cannot renew it.
+                if (certificate_document.id in explicit_ids and certificate_document.stato_upload == "persistente"
+                        and certificate_document.upload_batch_id):
+                    for evidence in certificate_document.evidences:
+                        if evidence.tipo_evidenza == _CERTIFICATE_RETRY:
+                            evidence.tipo_evidenza = _CERTIFICATE_RETRY_USED
                 _save_run(
                     db,
                     run,
@@ -9164,15 +9265,18 @@ def run_autonomous_processing(
                 )
                 try:
                     try:
-                        _run_retryable_processing_step(
+                        reading = _run_retryable_processing_step(
                             run=run, db=db, label=f"Lettura AI certificato {certificate_document.nome_file_originale}",
-                            operation=read_certificate,
+                            operation=read_certificate, certificate_read=True,
                         )
                     except HTTPException:
                         if not certificate_ai_cache.get(certificate_document.id, {}).get("_reuse_persistence_pending"):
                             raise
                         # The reuse layer retries the write from memory without a second AI call.
-                        read_certificate()
+                        reading = read_certificate()
+                    if not any(value for block in ("match_values", "supplier_fields")
+                               for value in (reading.get(block) or {}).values()):
+                        raise HTTPException(422, "Nessun dato identificativo del certificato leggibile.")
                 except HTTPException as exc:
                     # Do not let a later stage read the failed certificate again
                     # and abort the entire upload. Historical rows are read-only.
@@ -9183,6 +9287,11 @@ def run_autonomous_processing(
                     reason = f"Lettura AI certificato non riuscita: {exc.detail}"
                     if isinstance(exc, ImpolMaskReviewRequired) and certificate_document.id in explicit_ids:
                         reason += " Usare il fallback manuale per questo certificato."
+                    elif (certificate_document.id in explicit_ids
+                          and (_is_retryable_processing_error(exc, certificate_read=True)
+                               or certificate_ai_cache.get(certificate_document.id, {}).get("_reuse_persistence_pending"))
+                          and _allow_certificate_retry(db, certificate_document, actor_id=actor_id)):
+                        reason += " Ricaricare solo questo certificato per riprovare."
                     _add_failed_notification_item(
                         failed_notification_items,
                         file_name=certificate_document.nome_file_originale,
@@ -9211,9 +9320,20 @@ def run_autonomous_processing(
                 current_document_name=ddt_document.nome_file_originale,
                 messaggio_corrente=f"Analizzo righe DDT {ddt_index}/{len(ddt_documents)}: {ddt_document.nome_file_originale}",
             )
-            plan = build_document_row_split_plan(prepare_document_for_reader(db, ddt_document))
+            try:
+                plan = build_document_row_split_plan(prepare_document_for_reader(db, ddt_document))
+            except HTTPException as exc:
+                blocked_ids.add(ddt_document.id)
+                ddt_document.stato_elaborazione = "errore"
+                _add_failed_notification_item(
+                    failed_notification_items, file_name=ddt_document.nome_file_originale,
+                    reason=f"Preparazione DDT non riuscita: {exc.detail}",
+                )
+                _save_run(db, run, ultimo_errore=str(exc.detail))
+                continue
             candidate_count = len(plan.row_split_candidates)
             total_target_rows += candidate_count if candidate_count else 1
+        ddt_documents = [d for d in ddt_documents if d.id not in blocked_ids]
         total_target_rows += len(explicit_certificate_documents)
         archive_count = len(certificate_documents) - len(explicit_certificate_documents)
         _save_run(db, run, totale_documenti_certificato=len(certificate_document_ids) + archive_count,
@@ -9263,6 +9383,8 @@ def run_autonomous_processing(
                     if created_count:
                         _save_run(db, run, righe_create=run.righe_create + created_count)
                 except HTTPException as exc:
+                    blocked_ids.add(ddt_document.id)
+                    ddt_document.stato_elaborazione = "errore"
                     _add_failed_notification_item(
                         failed_notification_items,
                         file_name=ddt_document.nome_file_originale,
@@ -9472,6 +9594,7 @@ def run_autonomous_processing(
             created_certificate_rows, certificate_first_matches = _ensure_certificate_first_rows(
                 db=db,
                 certificate_documents=explicit_certificate_documents,
+                failed_items=failed_notification_items,
                 actor_id=actor_id,
                 actor_email=actor_email,
                 openai_api_key=openai_api_key,
@@ -13366,7 +13489,7 @@ def _build_aluminium_bozen_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_aluminium_bozen_ddt_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"aluminium_bozen_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -13404,7 +13527,7 @@ def _build_impol_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_impol_ddt_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"impol_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -13606,7 +13729,7 @@ def _extract_impol_ddt_row_groups_from_openai(
 
 
 def _parse_openai_json_payload_for_row_groups(payload: str) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -13666,7 +13789,7 @@ def _parse_openai_json_payload_for_row_groups(payload: str) -> tuple[str | None,
 def _parse_openai_json_payload_for_impol_row_groups(
     payload: str,
 ) -> tuple[str | None, str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -15325,7 +15448,7 @@ def _build_grupa_kety_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_grupa_kety_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"grupa_kety_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -15410,7 +15533,7 @@ def _extract_grupa_kety_ddt_row_groups_from_openai(
 
 
 def _parse_openai_json_payload_for_grupa_kety_row_groups(payload: str) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -16050,7 +16173,7 @@ def _build_arconic_hannover_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_arconic_hannover_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"arconic_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -16144,7 +16267,7 @@ def _extract_arconic_hannover_ddt_row_groups_from_openai(
 
 
 def _parse_openai_json_payload_for_arconic_row_groups(payload: str) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -17436,7 +17559,7 @@ def _get_latest_temporary_upload_batch_id(db: Session, *, actor_id: int) -> str 
         db.query(Document)
         .filter(
             Document.utente_upload_id == actor_id,
-            Document.stato_upload == "temporaneo",
+            _pending_upload_clause(),
             Document.upload_batch_id.isnot(None),
         )
         .order_by(Document.data_upload.desc(), Document.id.desc())
@@ -17472,7 +17595,7 @@ def _delete_temporary_upload_batch(db: Session, *, actor_id: int, upload_batch_i
         .options(joinedload(Document.pages), joinedload(Document.evidences))
         .filter(
             Document.utente_upload_id == actor_id,
-            Document.stato_upload == "temporaneo",
+            _pending_upload_clause(),
             Document.upload_batch_id == upload_batch_id,
         )
         .all()
@@ -17483,6 +17606,10 @@ def _delete_temporary_upload_batch(db: Session, *, actor_id: int, upload_batch_i
     for document in documents:
         if document.rows_as_ddt or document.rows_as_certificate or document.matches or document.match_candidates:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot discard a batch that is already in use")
+        if document.stato_upload == "persistente":
+            document.upload_batch_id = None
+            document.stato_elaborazione = "errore"
+            continue
         page_ids = [page.id for page in document.pages]
         for evidence in document.evidences:
             _delete_storage_key_if_present(evidence.storage_key_derivato)
@@ -18100,6 +18227,7 @@ def _ensure_certificate_first_rows(
     use_ai_intervention: bool,
     run_id: int,
     certificate_ai_cache: dict[int, dict[str, object]] | None = None,
+    failed_items: list[dict[str, str]] | None = None,
 ) -> tuple[int, int]:
     created_count = 0
     linked_match_count = 0
@@ -18114,7 +18242,21 @@ def _ensure_certificate_first_rows(
         if existing_for_document is not None:
             continue
 
-        certificate_document = prepare_document_for_reader(db, certificate_document)
+        try:
+            certificate_document = prepare_document_for_reader(db, certificate_document)
+        except HTTPException as exc:
+            # A supplier without a vision reader, for instance, can first
+            # reach the page decoder here instead of during the pre-read.
+            if failed_items is None or exc.status_code not in (404, 422):
+                raise
+            db.info.setdefault(TYPE_GUARD_BLOCKED_KEY, set()).add(certificate_document.id)
+            certificate_document.stato_elaborazione = "errore"
+            _add_failed_notification_item(
+                failed_items, file_name=certificate_document.nome_file_originale,
+                reason=f"Preparazione certificato non riuscita: {exc.detail}",
+            )
+            db.commit()
+            continue
         template = resolve_supplier_template(
             certificate_document.supplier.ragione_sociale if certificate_document.supplier is not None else None,
             certificate_document.nome_file_originale,
@@ -22220,6 +22362,33 @@ def _extract_pdf_page_payloads(document: Document, storage_path: Path) -> list[d
     return page_payloads
 
 
+class _UnreadableDocument(HTTPException):
+    def __init__(self, detail="PDF non leggibile. Verificare il documento originale."):
+        super().__init__(422, detail)
+
+
+class _UnreadablePage(_UnreadableDocument):
+    def __init__(self):
+        super().__init__("Immagine della pagina incompleta o non leggibile. Verificare il PDF originale.")
+
+
+def _open_reader_image(image_path):
+    # Pillow often first notices a truncated PNG on load(), not on open().
+    # Only convert decoding errors, not failures writing crops or accessing storage.
+    try:
+        image = Image.open(image_path)
+        try:
+            image.load()
+        except Exception:
+            image.close()
+            raise
+        return image
+    except (OSError, Image.DecompressionBombError, SyntaxError) as exc:
+        if isinstance(exc, OSError) and exc.errno is not None:
+            raise
+        raise _UnreadablePage() from exc
+
+
 def _ensure_document_page_images(db: Session, document: Document) -> Document:
     if document.pages and all(page.immagine_pagina_storage_key for page in document.pages):
         return document
@@ -22228,7 +22397,10 @@ def _ensure_document_page_images(db: Session, document: Document) -> Document:
     if not _is_pdf_document(document, document.mime_type):
         return document
 
-    fitz_doc = fitz.open(str(storage_path))
+    try:
+        fitz_doc = fitz.open(str(storage_path))
+    except fitz.FileDataError as exc:
+        raise _UnreadableDocument() from exc
     changed = False
     try:
         for page in document.pages:
@@ -22317,7 +22489,7 @@ def _ocr_page_image(image_path: Path, *, page_number: int) -> tuple[str | None, 
     best_text: str | None = None
     best_state = "ocr_locale"
     best_score = -1
-    with Image.open(image_path) as image:
+    with _open_reader_image(image_path) as image:
         for config, state in candidates:
             try:
                 text = pytesseract.image_to_string(image, lang="eng+ita+deu", config=config)
@@ -22357,7 +22529,7 @@ def _build_ddt_safe_crops(
     crops: dict[str, dict[str, str | int]] = {}
     for page in pages:
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             crop_specs = [
                 ("upper", (0.08, 0.18, 0.92, 0.56), "generic_ddt"),
                 ("lower", (0.08, 0.54, 0.92, 0.90), "generic_ddt"),
@@ -22429,7 +22601,7 @@ def _build_certificate_safe_crops(
         if not page.immagine_pagina_storage_key:
             continue
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             crop_specs = [
                 ("body_upper", (0.10, 0.16, 0.92, 0.48), "certificate_body"),
                 ("body_middle", (0.10, 0.34, 0.92, 0.70), "certificate_body"),
@@ -22586,7 +22758,7 @@ def _build_aluminium_bozen_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_aluminium_bozen_certificate_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -22639,7 +22811,7 @@ def _build_aww_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_aww_certificate_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"aww_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -22774,7 +22946,7 @@ def _build_impol_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_impol_certificate_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"impol_masked_page_{page.numero_pagina}")
             source_text = "\n".join(filter(None, [page.testo_estratto, page.ocr_text, masked_page.info.get("impol_source_text")]))
@@ -22823,7 +22995,7 @@ def _build_metalba_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_metalba_certificate_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"metalba_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -22871,7 +23043,7 @@ def _build_leichtmetall_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_leichtmetall_certificate_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"leichtmetall_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -22930,7 +23102,7 @@ def _build_neuman_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_neuman_certificate_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"neuman_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -22977,7 +23149,7 @@ def _build_grupa_kety_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_grupa_kety_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"grupa_kety_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -23089,7 +23261,7 @@ def _build_arconic_hannover_certificate_safe_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_arconic_hannover_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"arconic_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -24199,7 +24371,7 @@ def _create_dynamic_page_crop(
     save_crop,
 ) -> dict[str, str | int] | None:
     image_path = get_document_page_image_path(page)
-    with Image.open(image_path) as image:
+    with _open_reader_image(image_path) as image:
         return _create_image_crop_definition(
             page,
             image,
@@ -24757,8 +24929,14 @@ def _extract_aluminium_bozen_certificate_payload_from_openai(
     return _parse_openai_json_payload_for_certificate_bundle(response.output_text)
 
 
-def _parse_openai_json_payload_for_certificate_bundle(payload: str) -> dict[str, object]:
-    text = payload.strip()
+def _reader_response_text(payload: str | None) -> str:
+    if not isinstance(payload, str) or not payload.strip():
+        raise HTTPException(502, "Risposta AI vuota durante la lettura del documento.")
+    return payload.strip()
+
+
+def _parse_openai_json_payload_for_certificate_bundle(payload: str | None) -> dict[str, object]:
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -24772,8 +24950,18 @@ def _parse_openai_json_payload_for_certificate_bundle(payload: str) -> dict[str,
             data = json.loads(match.group(0))
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Invalid JSON from certificate AI extraction") from exc
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Unexpected certificate AI payload structure")
+    if not isinstance(data, dict) or not data:
+        raise HTTPException(502, "Risposta AI priva di dati utilizzabili.")
+    # This parser is also used for the Leichtmetall DDT type check. Do
+    # not impose a certificate schema on DDTs or require optional sections.
+    for key in ("core", "chemistry_raw", "mechanical_raw", "notes_raw", "mechanical_requirement_raw"):
+        block = data.get(key)
+        if block and not isinstance(block, dict):
+            raise HTTPException(502, f"Formato non valido nella risposta AI: {key}.")
+    mechanical = data.get("mechanical_raw") or {}
+    measured = mechanical.get("measured_rows")
+    if measured and (not isinstance(measured, list) or not all(isinstance(row, dict) for row in measured)):
+        raise HTTPException(502, "Formato non valido nelle misure del certificato.")
     return data
 
 
@@ -24894,7 +25082,7 @@ def _get_impol_certificate_ai_payload(
 
     try:
         crops = _build_certificate_safe_crops(pages, supplier_key="impol")
-    except Image.UnidentifiedImageError as exc:
+    except (Image.UnidentifiedImageError, _UnreadablePage) as exc:
         raise ImpolMaskReviewRequired("immagine della pagina non leggibile") from exc
     page_images = _select_impol_certificate_document_images(crops)
     if len(page_images) != expected:
@@ -25233,7 +25421,7 @@ def _build_metalba_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_metalba_ddt_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"metalba_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -25416,7 +25604,7 @@ def _parse_openai_json_payload_for_metalba_row_groups(
     packing_expected: bool = False,
     printed_packages=None, printed_summary=None, first_disputes=None, retry=False,
 ) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -25616,7 +25804,7 @@ def _build_leichtmetall_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_leichtmetall_ddt_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"leichtmetall_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -25721,7 +25909,7 @@ def _extract_leichtmetall_ddt_row_groups_from_openai(
 def _parse_openai_json_payload_for_leichtmetall_row_groups(
     payload: str,
 ) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -25932,7 +26120,7 @@ def _build_aww_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_aww_ddt_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"aww_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -26079,7 +26267,7 @@ def _extract_aww_ddt_row_groups_from_openai(
 def _parse_openai_json_payload_for_aww_row_groups(
     payload: str,
 ) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -26417,7 +26605,7 @@ def _build_neuman_ddt_group_crops(
 
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_neuman_ddt_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"neuman_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -26517,7 +26705,7 @@ def _extract_neuman_ddt_row_groups_from_openai(
 def _parse_openai_json_payload_for_neuman_row_groups(
     payload: str,
 ) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -28161,7 +28349,7 @@ def _build_zalco_ddt_group_crops(
     image_pages = [page for page in sorted(pages, key=lambda item: item.numero_pagina) if page.immagine_pagina_storage_key]
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_zalco_masked_page(image)
             storage_key = _save_ddt_crop(page, masked_page, f"zalco_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -28240,7 +28428,7 @@ def _extract_zalco_ddt_row_groups_from_openai(
 
 
 def _parse_openai_json_payload_for_zalco_row_groups(payload: str) -> tuple[str | None, list[dict[str, object]]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -28641,7 +28829,7 @@ def _build_zalco_certificate_safe_crops(
     image_pages = [page for page in sorted(pages, key=lambda item: item.numero_pagina) if page.immagine_pagina_storage_key]
     for index, page in enumerate(image_pages):
         image_path = get_document_page_image_path(page)
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             masked_page = _build_zalco_masked_page(image)
             storage_key = _save_certificate_crop(page, masked_page, f"zalco_masked_page_{page.numero_pagina}")
             width, height = masked_page.size
@@ -28779,7 +28967,7 @@ def _normalize_zalco_alloy(value: str | None) -> str | None:
 
 
 def _parse_openai_json_payload_for_fields(payload: str, field_names: list[str]) -> dict[str, dict[str, str | None]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -28811,7 +28999,7 @@ def _parse_openai_json_payload_for_fields(payload: str, field_names: list[str]) 
 
 
 def _parse_openai_json_payload(payload: str) -> dict[str, dict[str, str | None]]:
-    text = payload.strip()
+    text = _reader_response_text(payload)
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -32103,7 +32291,7 @@ def _extract_aluminium_bozen_mechanical_crop_lines(page: DocumentPage) -> list[s
         return []
 
     try:
-        with Image.open(image_path) as image:
+        with _open_reader_image(image_path) as image:
             width, height = image.size
             crop = image.crop(
                 (
