@@ -43,6 +43,8 @@ def _alloy_key(*values: object) -> str | None:
             if not match:
                 continue
             number, suffix = match.groups()
+            if token == "6111A":
+                return token
             if number in {"2017", "2618", "6005", "6110"} and suffix == "A":
                 return f"{number}A"
             return number

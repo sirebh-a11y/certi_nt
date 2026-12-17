@@ -54,8 +54,8 @@ class AcquisitionStandardPreviewTest(unittest.TestCase):
     def test_incoming_profiles_cover_the_customer_table(self):
         profiles = incoming_chemistry_profiles()
 
-        self.assertEqual(len(profiles), 20)
-        self.assertEqual(len({profile.code for profile in profiles}), 20)
+        self.assertEqual(len(profiles), 21)
+        self.assertEqual(len({profile.code for profile in profiles}), len(profiles))
         self.assertTrue(all(profile.limits for profile in profiles))
 
     def test_incoming_profile_selection_preserves_special_variants(self):
@@ -65,6 +65,10 @@ class AcquisitionStandardPreviewTest(unittest.TestCase):
             (("6082H F", None, None), "6082H_LST03A"),
             (("6082", "LST03-A", None), "6082H_LST03A"),
             (("6082 LF", None, None), "6082L"),
+            (("6110A F", "6111A", "LST 02-A"), "6110A"),
+            (("6111A", None, None), "6111A_LST02A"),
+            (("6111A F", None, None), "6111A_LST02A"),
+            (("EN AW-6111a F", None, None), "6111A_LST02A"),
             (("6182", None, "LST07"), "6182_LST07"),
             (("7075 T6", None, None), "7075"),
         )
@@ -78,6 +82,55 @@ class AcquisitionStandardPreviewTest(unittest.TestCase):
                 )
                 self.assertIsNotNone(profile)
                 self.assertEqual(profile.code, expected)
+
+    def test_lst02a_does_not_identify_6111a_by_itself(self):
+        for alloy in (None, "6110", "6111", "6111B", "6111AB"):
+            with self.subTest(alloy=alloy):
+                profile = find_incoming_chemistry_profile(
+                    lega_base=alloy, lega_designazione=None, variante_lega="LST 02-A",
+                )
+                self.assertIsNone(profile)
+
+    def test_6111a_checks_only_the_eleven_sheet_limits_inclusively(self):
+        expected = {
+            "Si": (0.8, 1.0), "Fe": (None, 0.2), "Cu": (0.4, 0.5), "Mn": (0.4, 0.5),
+            "Mg": (0.7, 0.9), "Cr": (0.15, 0.25), "Zn": (None, 0.05), "Ti": (None, 0.05),
+            "Pb": (None, 0.006), "Zr": (0.08, 0.14), "Be": (0.005, 0.006),
+        }
+        profile = find_incoming_chemistry_profile(
+            lega_base="6111A", lega_designazione=None, variante_lega=None,
+        )
+        self.assertIsNotNone(profile)
+        self.assertEqual({limit.element for limit in profile.limits}, set(expected))
+        for element, (low, high) in expected.items():
+            cases = [(high, "conforme"), (high + 0.0001, "non_conforme")]
+            if low is not None:
+                cases.extend([(low, "conforme"), (low - 0.0001, "non_conforme")])
+            for value, status in cases:
+                with self.subTest(element=element, value=value):
+                    fields = {element: f"{value:.4f}".replace(".", ",")}
+                    preview = preview_acquisition_row_standard_conformity(
+                        None, row=self._row(alloy="6111A F"),
+                        payload=AcquisitionStandardPreviewRequest(block="chimica", fields=fields),
+                    )
+                    self.assertEqual(preview.standard_label, "6111A LST 02-A")
+                    self.assertEqual(preview.status, status, preview.issues)
+
+    def test_6111a_warnings_do_not_apply_to_6110a_even_with_lst02a(self):
+        fields = {"Si": "0,91", "Zn": "0,0501", "Be": "0.0000", "Zr": "0,0799", "Pb": "0.0061"}
+        for alloy, label, issues in (
+            ("6111A", "6111A LST 02-A", {"Zn", "Be", "Zr", "Pb"}),
+            ("6110A F", "EN AW 6110A", set()),
+        ):
+            with self.subTest(alloy=alloy):
+                row = self._row(alloy=alloy, variant="LST 02-A")
+                preview = preview_acquisition_row_standard_conformity(
+                    None, row=row, payload=AcquisitionStandardPreviewRequest(block="chimica", fields=fields),
+                )
+                self.assertEqual(preview.standard_label, label)
+                self.assertEqual(preview.status, "non_conforme" if issues else "conforme")
+                self.assertEqual({issue.field for issue in preview.issues}, issues)
+                self.assertEqual(row.lega_base, alloy)
 
     def test_incoming_chemistry_checks_only_values_that_are_present(self):
         preview = preview_acquisition_row_standard_conformity(

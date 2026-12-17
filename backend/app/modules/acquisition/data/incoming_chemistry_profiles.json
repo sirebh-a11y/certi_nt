@@ -1,6 +1,6 @@
 {
-  "version": "2026-09-22",
-  "source": "Composizioni chimiche secondo UNI EN 573-3+LST+AA.xlsx - Foglio1 B3:N23",
+  "version": "2026-12-17",
+  "source": "Composizioni chimiche secondo UNI EN 573-3+LST+AA.xlsx - Foglio1 B3:N23; scheda 6111A LST 02-A",
   "profiles": [
     {
       "code": "2014",
@@ -137,6 +137,17 @@
         "Si": {"min": 0.7, "max": 1.1}, "Fe": {"max": 0.5}, "Cu": {"min": 0.3, "max": 0.8},
         "Mn": {"min": 0.3, "max": 0.9}, "Mg": {"min": 0.7, "max": 1.1}, "Cr": {"min": 0.05, "max": 0.25},
         "Zn": {"max": 0.2}, "Zr+Ti": {"max": 0.2}
+      }
+    },
+    {
+      "code": "6111A_LST02A",
+      "label": "6111A LST 02-A",
+      "base_alloy": "6111A",
+      "limits": {
+        "Si": {"min": 0.8, "max": 1.0}, "Fe": {"max": 0.2}, "Cu": {"min": 0.4, "max": 0.5},
+        "Mn": {"min": 0.4, "max": 0.5}, "Mg": {"min": 0.7, "max": 0.9}, "Cr": {"min": 0.15, "max": 0.25},
+        "Zn": {"max": 0.05}, "Ti": {"max": 0.05}, "Pb": {"max": 0.006},
+        "Zr": {"min": 0.08, "max": 0.14}, "Be": {"min": 0.005, "max": 0.006}
       }
     },
     {
