@@ -5,6 +5,7 @@ un permesso di intervenire. Per lo stato fanno fede Git, l'ultimo verbale e,
 per l'installato, la verifica sul server autorizzata.
 Leggere [AGENTS.md](AGENTS.md). Poi scegliere il percorso:
 
+- [Consegna Ubuntu → Windows del 19/12/2026](docs/development/consegna_ubuntu_20261219.md) — ambiente già operativo, audit e quattro test PostgreSQL aperti. Leggere prima di riprendere il lavoro sui due PC.
 - [Primo avvio su WSubuntu](docs/development/wsubuntu.md) — sviluppo locale, separato da ALLIA.
 - [Registro Beta](docs/deploy/registro_beta.md) — ultimo rilascio, verbali condivisi e decisioni da non ripetere.
 - [Collegamento e deploy Beta](docs/deploy/beta_da_ubuntu.md) — accesso distinto, **produzione reale**.
