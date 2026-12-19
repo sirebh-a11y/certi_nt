@@ -1,15 +1,96 @@
-# Aggiornamento soft alpha su server
+# CERTI Beta — aggiornamento del server senza sostituire i dati
 
-Questo documento descrive come aggiornare la alpha sul server `certi-test.forgialluminio.it` partendo dall'app locale gia modificata e da GitHub aggiornato, senza cancellare database, storage documentale o configurazioni server.
+**Produzione reale.** Il nome del manuale, `certi-test.forgialluminio.it`,
+`alpha-produzione` e `docker-compose.alpha.yml` sono storici. Non rinominarli.
+Per ultima versione e singoli esiti aprire il [registro Beta](registro_beta.md).
+Su Ubuntu leggere anche la [guida dedicata](beta_da_ubuntu.md): gli esempi
+PowerShell e i percorsi Windows non si applicano a Bash.
 
-Per una futura release con gestione delle variazioni eSolver, seguire anche la
-[procedura Beta: variazioni DDT e recupero mirato del 2866](beta_ddt_revisions_2866.md).
-È un intervento da autorizzare, non una pulizia né un recupero storico automatico.
+## Sequenza per ogni deploy Beta
 
-## Obiettivo
+Questo è il punto di ingresso. Le sezioni datate conservano decisioni,
+incidenti e mitigazioni: **non sono una sequenza di comandi da eseguire**.
+Se installato, istruzioni e perimetro autorizzato divergono, fermarsi.
 
-Aggiornare il codice applicativo Alpha e le sole integrazioni database approvate,
-senza sostituire il database con quello locale.
+1. **Identificare partenza e obiettivo.** Distinguere audit, commit/push e
+   deploy autorizzato. Rilevare `SOURCE_COMMIT`, immagini, bundle, schema,
+   configurazione e stato dei servizi. Confrontare con ultimo verbale e Git,
+   esaminare l'intero delta, distinguere aggiornamenti solo documentali.
+   Registrare il ripiego di questa finestra: non quello del verbale precedente.
+2. **Spazio e attività.** Prima di trasferire e di nuovo prima del fermo,
+   [riferire spazio e margine](#spazio-server-controllo-obbligatorio-a-ogni-deploy)
+   separatamente per root/Docker e dati/backup, calcolando il picco di backup,
+   ripristino isolato e build. Niente pulizia senza verifica e OK sui singoli
+   oggetti; se lo spazio non basta, stop. I duplicati di luglio rimossi il 18/10
+   non liberano altro spazio. Verificare utenti, upload, run AI, Word/PDF,
+   sincronizzazioni, transazioni e lavori `queued`/`running`. Non interrompere
+   letture lente. Non dedurre l'inattività dall'orario.
+3. **Pacchetto.** Dal commit `main` pubblicato ricostruire il pacchetto completo,
+   [confrontare gli alberi Git](#verificare-integralmente-i-due-alberi-git),
+   verificare esclusione Lab, versione backend/footer/bundle e collaudare la
+   candidata effettiva. Tag nuovo e libero, mai force. Verificare TAR e SHA-256
+   alle due estremità. Rispettare i [vincoli sulle basi Docker](#tag-base-mutabili-e-dipendenze--lezione-del-2410).
+4. **Manutenzione autorizzata.** Solo a sistema libero, fermare backend e
+   frontend CERTI, non PostgreSQL né gli altri servizi. Con un unico `TS`
+   fare [backup](#backup-prima-dellaggiornamento) privati di app/configurazione,
+   dump e storage completo, inclusi i lavori di integrazione. Verificare hash,
+   ripristino PostgreSQL isolato, dati, documenti ed export prima di intervenire.
+   Non copiare dati sul PC senza consenso. Non usare il DB di sviluppo in Beta.
+5. **Installazione e dati.** Proteggere `.env`, chiave applicativa, mount,
+   storage e permessi. Verificare lo spazio dopo backup e build. Nessun avvio
+   sul DB reale prima dei controlli. Solo nuove migrazioni necessarie,
+   collaudate e approvate. Archiviazioni e recuperi richiedono una nuova
+   anteprima sui dati Beta e OK separato. Non ripetere interventi storici.
+6. **[Riapertura separata](#riapertura-separata-solo-dopo-tutte-le-verifiche).**
+   Confrontare con lo stato iniziale file, DB, export PDF, permessi, variabili
+   effettive e mapping PostgreSQL. Confermare i tre flag DDT sotto. Solo
+   immagini verificate, senza build o pull impliciti. Se un controllo fallisce,
+   non riaprire automaticamente: riferire cosa è fermo e concordare il ripiego.
+7. **Verifica e consegna.** Controllare HTTP pubblico, UI e bundle realmente
+   servito, tag/commit, log mirati, job, export, funzionalità cambiate, spazio.
+   Non produrre PDF reali, inviare mail o usare GET mutanti come prove.
+   [Aggiornare verbale e registro](registro_beta.md#chiusura-obbligatoria-di-ogni-deploy)
+   e riferire separatamente esito del deploy ed esito della pubblicazione su Git.
+
+### DDT e integrazioni in Beta
+
+- Dalla [Beta 1.3](beta13_deploy_20261125.md) la raccolta DDT eSolver è
+  **giornaliera alle 18:00 Europe/Rome**, senza bisogno del browser.
+  Quarta e la ripresa dei lavori locali restano ogni 15 minuti. Controllare
+  ultimo tentativo, ultimo successo e prossima lettura. **Non forzare né
+  attendere le 18 per chiudere il deploy.** Un ciclo futuro non risulta
+  verificato. Se una fascia è stata saltata controllare lo stato del
+  [recupero automatico](../tasks/ddt_daily_schedule_20261125.md), senza duplicarlo.
+- In esercizio sono stati autorizzati `DDT_SNAPSHOT_ENABLED=true`,
+  `DDT_WORD_REUSE_ENABLED=true` e `DDT_REVISIONS_ENABLED=true`.
+  Verificare prima e dopo anche destinatario Qualità, SMTP e URL. Se i
+  valori differiscono dal previsto, chiarire prima di intervenire. I default
+  Compose e gli override di isolamento **non** sono il profilo operativo.
+  Nei collaudi isolare anche rete, credenziali esterne, posta e scheduler.
+  Gli esempi di manutenzione Alpha precedono le revisioni: per operazioni
+  isolate che richiedono worker spenti, disattivare **tutti e tre** i flag
+  nel solo processo di prova. Non alterare il profilo dei servizi operativi.
+- Il [recupero 2866](beta11_deploy_20261122.md) è concluso. Il
+  [piano Impol 87](impol_run87_preflight.md) non è stato eseguito nella 1.8
+  e non fa parte dei deploy ordinari. Nessun ricalcolo storico implicito.
+
+## Archivio tecnico delle modifiche Alpha e Beta
+
+Le espressioni «prossimo deploy», «in locale» e «attendere il primo ciclo»
+nelle note datate si riferiscono alla singola fase storica. Restano valide
+le cautele sui dati, le prove di ripristino e le richieste di autorizzazione.
+
+### Stato operativo 11/11 sera — Beta 1 installata
+
+**Beta `0.1.0.beta.1` pubblicata sul server e riaperta alle 20:37 italiane.**
+[Verbale del deploy](beta1_deploy_20261111.md): sorgente `db083aae`, pacchetto
+`v0.1.0-beta.1-deploy`, commit deploy `e073fe2`. Backup e ripristino isolato,
+migrazione additiva e controlli immediati superati; primo timer naturale
+**20:52–20:53 italiano verificato**, eSolver DDT e Quarta entrambi riusciti.
+Le sezioni di preparazione 11/11 sotto descrivono il lavoro ora installato,
+non attività ancora da autorizzare o recuperi da ripetere. Restano invariati
+dominio, percorsi, `.env`, PostgreSQL e altro stack. Nessuna pulizia o taglio DDT.
+Ricaricare le schede con Ctrl+F5 per usare il nuovo client con attesa asincrona.
 
 ### Audit cumulativo 11/11 — correzione locale e attese esterne
 
@@ -310,7 +391,10 @@ Intervento locale e commit/push autorizzati; deploy da autorizzare a parte.
   Tutte le cautele sotto su spazio, backup/restore, attivita utenti e pulizia
   preventiva da concordare restano obbligatorie e non sono sostituite qui.
 
-### Aluminium Bozen — nuovi gruppi DDT, preparato in locale (non installato)
+### Aluminium Bozen — preparazione storica dei gruppi DDT
+
+Per l'esito dei rilasci successivi consultare [Beta 1.1](beta11_deploy_20261122.md)
+e [Beta 1.5](beta15_deploy_20261214.md). La nota sotto precede queste installazioni.
 
 Distribuire insieme il backend, incluso `app/modules/acquisition/bozen_packing.py`,
 e la [scheda aggiornata del fornitore](../modules/ddt_supplier_template_aluminium_bozen.md).
@@ -781,9 +865,17 @@ nessuna variazione dei valori normalizzati di chimica, proprietà e note.
 Preflight e successivo verbale del passaggio:
 [Alpha 10.4 — Arconic](alpha10_4_preflight_20261024.md).
 
-### Punto di ingresso per i prossimi deploy — aggiornato 02/11/2026
+### Storico dei rilasci fino all'11/11/2026
 
-**Alpha 10.9 installata e riaperta il 02/11; integrita e primo timer verificati.**
+**Passaggio a Beta 1 l'11/11:** [verbale](beta1_deploy_20261111.md).
+Ripiego di quel solo rilascio: Alpha 10.9, non 10.8. Conservare backup
+`20261111_200236`, immagini precedenti e nuove tabelle/file tecnici; non fare
+un restore DB indiscriminato dopo nuove attività. Prima di fermare verificare
+anche i nuovi job queued/running, senza interrompere una lettura per la sua età.
+La migrazione Nome PDF e le due tabelle tecniche sono già applicate: verificarle
+idempotentemente, senza rilanciare vecchi recuperi, AI o archiviazioni.
+
+**Storico: Alpha 10.9 installata e riaperta il 02/11; integrita e primo timer verificati.**
 Pacchetto `v0.1.0-alpha.10.9-deploy`, deploy `b628288`, sorgente
 `7485ff6e2480cfb21a0d7cdf5e1388a79d51eac1`, app sempre `0.1.0.alpha.10`.
 [Verbale 10.9](alpha10_9_preflight_20261102.md). Cinque moduli backend; frontend,
@@ -840,36 +932,9 @@ Esiti, backup, approvazioni e arresti intermedi sono conservati nel
 [verbale Alpha 10.1](alpha10_1_preflight_20261009.md): le sue prime sezioni
 descrivono fasi superate, prevale l'esito finale e il ricontrollo sotto.
 
-**Sequenza operativa corrente:**
-
-1. Audit read-only di versione, dati/schema, utenti/run, servizi e spazio.
-   Presentare spazio disponibile, stima di backup/build e margine finale.
-   **Se viene proposta una pulizia, prima di eseguirla chiedere esplicitamente
-   all'utente se autorizza i target aggiornati nella sezione spazio**: i tre pacchetti duplicati
-   di luglio (802 MB) sono già stati rimossi il 18/10, non contarli di nuovo.
-   Nessuna risposta o solo OK al deploy
-   non autorizzano la pulizia. Se lo spazio non basta, fermarsi e concordare
-   una soluzione; non usare backup di sicurezza come spazio sacrificabile.
-2. Scegliere il nuovo commit `main` pubblicato, rigenerare integralmente il
-   pacchetto, confrontare alberi/hash e testare il contenuto effettivo. Verificare
-   versione backend/footer/bundle ed esclusione Lab. Nuovo tag libero, mai force.
-3. Dopo autorizzazione e finestra concordata, attendere conclusione di attività
-   utenti, AI, Word/PDF e job; fermare backend/frontend, non PostgreSQL o altro
-   stack. Backup verificati app/configurazione, DB e storage con UN SOLO `TS`.
-4. Installare il codice preservando `.env` e dati; costruire senza avvio.
-   Le nuove immagini possono ricostruire dipendenze e consumare più spazio:
-   misurare anche dopo backup e build; collaudare le immagini realmente ottenute.
-5. Applicare **soltanto nuove preparazioni necessarie, collaudate e autorizzate**.
-   Le operazioni del 01/10 e 09/10 elencate sotto sono già concluse: non ripeterle
-   perché il loro codice è ancora nel pacchetto. Nuove archiviazioni/recuperi
-   richiedono nuove preview sui dati Alpha, backup e OK specifici; mai copie del DB locale.
-6. Verificare dati/file/export e riaprire separatamente. Preservare
-   `DDT_SNAPSHOT_ENABLED=true` e `DDT_WORD_REUSE_ENABLED=true`, già autorizzati,
-   senza quarantena speciale OL1232. Gli override `false` negli esempi one-off
-   isolano la manutenzione: NON sono il valore da lasciare nell'app riaperta.
-7. Verificare health pubblico, mapping/permessi DB, UI e bundle, job automatici,
-   messaggi, file e spazio finale. Un ciclo chiamato manualmente non prova il timer.
-   Non generare/chiudere PDF reali per collaudo e non usare GET mutanti come audit.
+La [sequenza operativa](#sequenza-per-ogni-deploy-beta) è ora all'inizio del manuale.
+Le operazioni del 01/10 e 09/10 sono concluse. Nessuna quarantena speciale
+per OL1232. Non usare i backup di sicurezza come spazio sacrificabile.
 
 #### Tag base mutabili e dipendenze — lezione del 24/10
 
@@ -1254,8 +1319,9 @@ Soltanto dopo recupero verificato e OK specifico all'attivazione:
 1. Impostare `DDT_SNAPSHOT_ENABLED=true` nel solo `.env` Alpha.
 2. Ricreare il backend con `docker compose --env-file .env -f docker-compose.alpha.yml up -d --no-deps backend`.
    Un semplice `restart` non rilegge le variabili del container.
-3. Verificare che il parametro del container sia true e attendere il primo ciclo
-   automatico (ogni 15 minuti). Controllare l'ultima esecuzione riuscita, i dati
+3. Alla prima attivazione Alpha si attendeva il primo ciclo ogni 15 minuti.
+   In Beta seguire [la regola delle 18:00](#ddt-e-integrazioni-in-beta).
+   Controllare il parametro effettivo, l'ultima esecuzione riuscita, i dati
    conservati e l'avviso di collegamento della pagina. L'avvio del container da
    solo non dimostra che la lettura eSolver sia riuscita.
 4. Se il ciclo fallisce, mantenere gli utenti informati e diagnosticare: non
@@ -1474,8 +1540,9 @@ non rieseguire i report del 09/10 e non disattivare il riuso ordinario già atti
    Per OL997: riga 2354 e PDF intatti; riga 2397 con Word aggiornato e PDF ancora
    da preparare. Non usare generazione PDF reale su Alpha come test.
 8. **Riapertura e sorveglianza:** riprendere avvio/controlli generali sotto,
-   conservando configurazione e cadenza DDT gia autorizzate (15 minuti).
-   Verificare primo ciclo riuscito, nessuna duplicazione o riscrittura, Registro,
+   conservando configurazione e [cadenza DDT in vigore](#ddt-e-integrazioni-in-beta).
+   Distinguere il riuso Word locale dalla raccolta eSolver. Verificare i cicli
+   effettivamente avvenuti, nessuna duplicazione o riscrittura, Registro,
    coda e messaggi. Il caso di nuovo DDT a distanza di mesi si prova in locale:
    non inserire spedizioni fittizie su Alpha. Alla prossima spedizione reale
    controllare la preparazione automatica. Annotare separatamente deploy, quote
@@ -1520,7 +1587,9 @@ prima di rimuoverli; un rollback DB non annulla il filesystem. I backup devono
 essere verificati/ripristinabili: il comando controlla soltanto leggibilita e
 intestazione del dump e presenza dell'archivio storage.
 
-Solo dopo recupero verificato e OK all'automatismo impostare nel `.env` server
+**Prima attivazione storica, già conclusa.** Non disattivare il riuso operativo
+perché un nuovo recupero mirato è stato rinviato. La sequenza originaria era:
+solo dopo recupero verificato e OK all'automatismo impostare nel `.env` server
 `DDT_WORD_REUSE_ENABLED=true`; conservare il valore preesistente di
 `DDT_SNAPSHOT_ENABLED`. Ricreare il backend, non limitarsi a `restart`, e
 verificare il primo ciclo e il log `ddt_word_reuse`. Se si rinvia il recupero,
@@ -1700,6 +1769,10 @@ L'installazione futura del Lab su Alpha non autorizzerà automaticamente il suo 
 
 ## Percorsi
 
+Da qui riprendono i dettagli operativi della [sequenza Beta](#sequenza-per-ogni-deploy-beta).
+Le denominazioni Alpha identificano l'infrastruttura ereditata. Esempi
+datati, tag, percorsi locali e nomi dei backup non sono valori da riusare.
+
 Sviluppo locale:
 
 - repo app: `C:\Users\sireb\VScodeProjects\certi_nt`
@@ -1802,20 +1875,21 @@ sulla pulizia secondo il punto di ingresso. Il flusso non autorizza cancellazion
 1. Sviluppo e test in locale sul ramo corretto.
 2. Verifica che il deploy corrente provenga da `main` e non dal futuro branch Lab.
 3. Verifica che il commit `main` non contenga il modulo Lab non ancora autorizzato.
-4. Commit e push del repo app.
+4. Verifica del commit pubblicato nel repo app (commit/push solo se autorizzati).
 5. Registrazione del commit app esatto in `alpha-produzione/SOURCE_COMMIT`.
 6. Rigenerazione completa di `alpha-produzione` dal commit app, senza copie parziali e senza file non tracciati.
-7. Confronto integrale tra commit app e pacchetto deploy.
+7. Dopo verifica del contenuto e commit locale autorizzato nel repository di distribuzione, confronto integrale tra i due commit.
 8. Verifica che backend, footer e bundle frontend riportino la stessa versione.
 9. Test del contenuto del pacchetto deploy.
-10. Commit, push e tag del repo deploy.
-11. Creazione archivio `.tar` pulito dalla cartella `alpha-produzione`.
-12. Copia archivio sul server in `/srv/certi_nt/backup`.
-13. Backup dell'app server attuale.
+10. Solo dopo confronto e collaudo del commit locale di distribuzione, creare un nuovo tag autorizzato.
+11. Creare e verificare il TAR dal tag, pubblicare commit e tag autorizzati e verificarne la corrispondenza sul remoto.
+12. Con spazio verificato, copiare il TAR in `/srv/certi_nt/backup` senza sovrascrivere file e confrontare gli hash.
+13. Nuovo controllo di spazio e attività, fermo autorizzato dei soli servizi applicativi, backup app/configurazione, DB e storage con prova di ripristino isolata.
 14. Sostituzione soft del codice, preservando `.env`, database e storage.
 15. Verifica dei parametri PostgreSQL preservati nel `.env`.
 16. Preparazioni database e preview/recuperi approvati, poi avvio separato di backend/frontend.
 17. Verifica del contenuto, delle versioni, dell'assenza del Lab non autorizzato e del mapping PostgreSQL realmente installati.
+18. Controlli finali e [verbale condiviso](registro_beta.md#chiusura-obbligatoria-di-ogni-deploy).
 
 ## Prima di aggiornare
 
@@ -1839,7 +1913,7 @@ Non procedere se:
 
 ### Spazio server: controllo obbligatorio a ogni deploy
 
-Prima di **ogni** deploy Alpha, misurare e riferire all'utente spazio totale,
+Prima di **ogni** deploy Beta, misurare e riferire all'utente spazio totale,
 occupato e libero, insieme alle dimensioni di backup, storage, database e Docker.
 Stimare anche lo spazio richiesto dai nuovi backup e dalle build. Comunicare il
 risultato **prima** di iniziare la parte che consuma spazio; decidere con l'utente
@@ -1856,7 +1930,7 @@ importi e lista al nuovo inventario: non riproporre file già rimossi come recup
 Registrare risposta e perimetro; senza OK specifico nessuna pulizia. Se l'utente
 non vuole pulire e lo spazio non basta, non iniziare il deploy.
 
-#### Aggiornamento spazio e ritorno backup 19/10 — assetto corrente
+#### Aggiornamento spazio e ritorno backup 19/10 — assetto da riconfermare
 
 IT ha reso disponibili circa 105,09 GB di filesystem dati, distinto dalla root
 da 24,63 GB. Sono sul nuovo disco `/srv/certi_nt/data` e `/srv/certi_nt/backup`
@@ -2123,7 +2197,7 @@ docker compose --env-file .env -f docker-compose.alpha.yml exec -T backend \
   python -c "from app.core.database import SessionLocal; from sqlalchemy import text; db=SessionLocal(); rows=db.execute(text(\"select id, stato, fase_corrente from acquisition_processing_runs where stato in ('in_coda', 'in_esecuzione') order by id desc limit 10\")).mappings().all(); print([dict(r) for r in rows]); db.close()"
 ```
 
-Se torna `[]`, non ci sono run attivi.
+Se torna `[]`, non ci sono run AI in quegli stati. Verificare anche gli altri lavori.
 
 Se ci sono run `in_coda` o `in_esecuzione`, non aggiornare subito: si rischia di interrompere un caricamento documenti o una lettura AI lunga.
 
@@ -2136,7 +2210,8 @@ docker compose --env-file .env -f docker-compose.alpha.yml exec -T postgres \
   -c "select id, stato, fase_corrente from acquisition_processing_runs where stato in ('in_coda', 'in_esecuzione') order by id desc limit 10;"
 ```
 
-Se torna `(0 rows)`, non ci sono run attivi.
+Se torna `(0 rows)`, non ci sono run AI in quegli stati. Questo non basta
+per il fermo: [controllare anche le altre attività](#sequenza-per-ogni-deploy-beta).
 
 ## Allineamento obbligatorio tra app e pacchetto deploy
 
@@ -2174,6 +2249,13 @@ Le cause individuate sono:
 - verifica della sola versione backend, senza controllare footer e bundle frontend.
 
 ### Generare il pacchetto da un commit pulito
+
+Confermare sul remoto gli hash di entrambi i `main`: il solo riferimento
+locale `origin/main` può essere vecchio. Se ci sono modifiche o residui
+usare una copia pulita, senza cancellarli. Gli esempi Windows presuppongono
+un'area di preparazione dedicata, verificata e priva di lavoro da preservare.
+Non eseguire il mirroring sul clone di lavoro o sul server. Su Ubuntu usare
+la [procedura dedicata](beta_da_ubuntu.md#preparazione-del-pacchetto-da-ubuntu).
 
 Da PowerShell usare una directory temporanea generata esclusivamente da `git archive`. Il comando include solo file tracciati dal commit scelto e non puo quindi includere PDF, immagini, cache o script temporanei presenti nella working tree.
 
@@ -2289,11 +2371,14 @@ $sourceCommit = (git -C $appRepo rev-parse HEAD).Trim()
 $deployCommit = (git -C $deployRepo rev-parse HEAD).Trim()
 
 function Read-GitTree([string]$repo, [string]$tree) {
-    $result = @{}
-    foreach ($line in (git -C $repo ls-tree -r $tree)) {
-        if ($line -match '^\d+ blob ([0-9a-f]+)\t(.+)$') {
-            $result[$Matches[2]] = $Matches[1]
+    $result = [hashtable]::new([StringComparer]::Ordinal)
+    $entries = @(git -C $repo ls-tree -r $tree)
+    if ($LASTEXITCODE -ne 0 -or !$entries.Count) { throw "Albero Git non leggibile: $tree" }
+    foreach ($line in $entries) {
+        if ($line -cnotmatch '^(100644|100755) blob ([0-9a-f]+)\t(.+)$') {
+            throw "Voce inattesa, verificare tipo e permessi: $line"
         }
+        $result.Add($Matches[3], "$($Matches[1]) $($Matches[2])")
     }
     return $result
 }
@@ -2301,6 +2386,11 @@ function Read-GitTree([string]$repo, [string]$tree) {
 $sourceTree = Read-GitTree $appRepo $sourceCommit
 $deployTree = Read-GitTree $deployRepo "${deployCommit}:alpha-produzione"
 $allowedDeployOnly = @('README_ALPHA.md', 'SOURCE_COMMIT')
+foreach ($name in $allowedDeployOnly) {
+    if (!$deployTree.ContainsKey($name) -or $sourceTree.ContainsKey($name)) {
+        throw "File specifico della distribuzione mancante o in conflitto: $name"
+    }
+}
 
 $missingFromDeploy = @(
     $sourceTree.Keys |
@@ -2314,7 +2404,7 @@ $differentContent = @(
 )
 $unexpectedInDeploy = @(
     $deployTree.Keys |
-        Where-Object { -not $sourceTree.ContainsKey($_) -and $allowedDeployOnly -notcontains $_ } |
+        Where-Object { -not $sourceTree.ContainsKey($_) -and $allowedDeployOnly -cnotcontains $_ } |
         Sort-Object
 )
 
@@ -2333,7 +2423,8 @@ if ($missingFromDeploy.Count -or $differentContent.Count -or $unexpectedInDeploy
 Write-Host "Pacchetto allineato al commit app $sourceCommit"
 ```
 
-Il confronto usa gli hash Git dei blob, quindi rileva anche differenze non visibili con un semplice elenco di nomi.
+Il confronto usa percorsi sensibili alle maiuscole, modi e hash dei blob.
+Verificare anche la provenienza di `README_ALPHA.md` dalla distribuzione.
 
 ### Verificare versione backend, footer e bundle
 
@@ -2382,7 +2473,10 @@ Se uno qualsiasi di questi controlli fallisce, non creare il tag e non trasferir
 
 ## Creare archivio dal deploy repo
 
-Dal PC locale, nel repo deploy:
+**Esempio storico Beta 1, non eseguire con questi riferimenti.** Verificare
+il tag libero sul remoto e localmente; non usare un archivio già esistente.
+Il commit locale di distribuzione precede il confronto degli alberi; il tag e
+la pubblicazione vengono dopo il confronto e i test. Dal PC locale, nel repo deploy:
 
 ```powershell
 cd C:\Users\sireb\VScodeProjects\certi_nt\deploy_repo\certi_nt_deploy
@@ -2400,10 +2494,11 @@ git archive --format=tar --output alpha-produzione-v0.1.0-beta.1-deploy.tar v0.1
 
 $archive = 'alpha-produzione-v0.1.0-beta.1-deploy.tar'
 $archiveEntries = @(tar -tf $archive)
+if ($LASTEXITCODE -ne 0 -or !$archiveEntries.Count) { throw 'TAR non leggibile.' }
 $forbiddenEntries = @(
     $archiveEntries | Where-Object {
         $_ -match '(^|/)(tmp|tmp_eval|storage|node_modules|dist|__pycache__)(/|$)' -or
-        $_ -eq '.env'
+        $_ -match '(^|/)\.env$'
     }
 )
 if ($forbiddenEntries.Count) {
@@ -2424,12 +2519,12 @@ git push origin main
 git push origin v0.1.0-beta.1-deploy
 ```
 
-Questi esempi indicano il prossimo pacchetto Beta 1, non un'autorizzazione a
-crearlo o pubblicarlo. Nei rilasci successivi aggiornare coerentemente il numero
+Questi esempi documentano il pacchetto Beta 1 pubblicato l'11/11, non un'autorizzazione a
+ricrearlo o ripubblicarlo. Nei rilasci successivi aggiornare coerentemente il numero
 in tutti i comandi, senza riutilizzare un tag già pubblicato.
 
 Se il tag esiste gia e si scopre che non rappresenta il pacchetto corretto, non spostare il tag con force push.
-Creare invece un tag progressivo, per esempio `v0.1.0-beta.1.1-deploy`.
+Creare invece un tag progressivo libero (da Beta 1 a 1.8 i tag sono già occupati).
 In quel caso la versione applicativa resta `0.1.0.beta.1`, mentre il suffisso
 aggiuntivo `.1` indica solo la revisione del pacchetto deploy. Un nuovo rilascio
 applicativo usa invece `.beta.2`, allineando backend e frontend.
@@ -2440,7 +2535,8 @@ La soglia di 50 MiB e intenzionalmente superiore alla dimensione normale osserva
 
 ## Copiare archivio sul server
 
-Da PowerShell locale:
+Esempio storico da PowerShell locale. Prima di ogni trasferimento autorizzato,
+verificare destinazione e nome nuovo, spazio disponibile e hash del pacchetto:
 
 ```powershell
 scp -i "$env:USERPROFILE\.ssh\certi_nt_admcerti01_ed25519" `
@@ -2479,10 +2575,13 @@ database e documenti, nella stessa finestra con writer fermi. Prima servono
 spazio verificato e OK al fermo. Non eseguire durante il solo audit/preparazione.
 Impostare UN SOLO `TS` e conservarlo per backup, report e verifiche: se si cambia
 shell riprendere i valori registrati nel verbale, non calcolare un nuovo timestamp.
+Esempio per archivi separati: adattare i percorsi alla cartella privata della
+manutenzione effettiva. Accertare che nessun altro processo possa scrivere.
 
 ```bash
 set -euo pipefail
-TAG=v0.1.0-beta.1-deploy
+: "${TAG:?Indicare il tag verificato della manutenzione corrente}"
+umask 077
 TS=$(date +%Y%m%d_%H%M%S)
 cd /srv/certi_nt
 test "$(pwd -P)" = /srv/certi_nt
@@ -2511,7 +2610,7 @@ sha256sum "backup/app_before_${TAG}_${TS}.tgz" \
   "backup/db_before_alpha_${TS}.sql" "backup/storage_before_alpha_${TS}.tgz" \
   > "backup/manifest_before_alpha_${TS}.sha256"
 sha256sum -c "backup/manifest_before_alpha_${TS}.sha256"
-df -h /srv/certi_nt
+df -h / /srv/certi_nt/app /srv/certi_nt/data /srv/certi_nt/backup /var/lib/docker
 ```
 
 L'archivio app contiene anche `.env`: accessi protetti, mai Git/web. Lo storage
@@ -2557,14 +2656,14 @@ backup con writer fermi e pausa prima della riapertura separata, per
 preview/import con la nuova immagine. Non avviare prima l'app, che aggiorna la
 cache utilizzata per recuperare lo storico.
 
-Sul server:
+**Verifiche preliminari sul server**, non un comando di installazione:
 
 ```bash
 set -euo pipefail
 : "${TAG:?Riprendere TAG della manutenzione}"
 : "${TS:?Riprendere TS dei backup verificati}"
 ARCHIVE=alpha-produzione-${TAG}.tar
-EXPECTED_SOURCE_COMMIT=HASH_COMPLETO_COMMIT_APP
+: "${EXPECTED_SOURCE_COMMIT:?Indicare il commit app verificato}"
 
 cd /srv/certi_nt
 test -f "backup/$ARCHIVE"
@@ -2580,16 +2679,19 @@ sha256sum -c "backup/manifest_before_alpha_${TS}.sha256"
 
 cd app
 test "$(pwd -P)" = "/srv/certi_nt/app"
-docker compose --env-file .env -f docker-compose.alpha.yml stop backend frontend
-
-find . -mindepth 1 -maxdepth 1 ! -name .env -exec rm -rf {} +
-tar -xf "../backup/$ARCHIVE" -C .
-test "$(tr -d '\r\n' < SOURCE_COMMIT)" = "$EXPECTED_SOURCE_COMMIT"
-
-docker compose --env-file .env -f docker-compose.alpha.yml build backend frontend
 ```
 
-**FERMARSI QUI:** questo blocco esegue solo installazione/build, non avvia l'app.
+**Installazione con servizi applicativi ancora fermi.** Non svuotare la
+directory dell'app. Prima di estrarre controllare che tutti i percorsi
+siano interni e non attraversino link o mount. Estrarre il pacchetto
+verificato in un'area privata nuova. Confrontare con il codice installato e la versione di partenza.
+In presenza di file inattesi, rimossi o rinominati, fermarsi e concordare
+la gestione puntuale: non lasciarli attivi né cancellarli in blocco.
+Applicare solo i file previsti, senza toccare configurazione o dati, quindi
+ricontrollare l'intero albero e `SOURCE_COMMIT`. Usare le immagini verificate
+o costruire senza avvio secondo i vincoli sui runtime; collaudare la candidata.
+
+**FERMARSI QUI:** non avviare l'app.
 Eseguire ora le sole nuove preparazioni/preview autorizzate e le verifiche del
 punto di ingresso; non ripetere quelle già concluse.
 Nei comandi dedicati sostituire `TIMESTAMP` con il `TS` dei backup verificati.
@@ -2597,8 +2699,9 @@ Non avviare bootstrap per aggirare un errore di migrazione o preview.
 
 ### Riapertura separata, solo dopo tutte le verifiche
 
-Controllare `.env` senza stamparne i segreti: mapping PostgreSQL preservato,
-raccolta DDT come già autorizzata. Decisione successiva del 09/10: l'utente ha
+Controllare `.env` e configurazione effettiva senza stamparne i segreti:
+mapping PostgreSQL, [tre flag DDT e avvisi](#ddt-e-integrazioni-in-beta)
+preservati. Decisione successiva del 09/10: l'utente ha
 autorizzato `DDT_WORD_REUSE_ENABLED=true` anche con OL1232 ancora da correggere,
 senza blocchi speciali; non ripristinare false per quel caso nei deploy futuri.
 Pacchetto/preparazioni incompleti impediscono
@@ -2606,13 +2709,14 @@ la riapertura. Solo al termine della manutenzione autorizzata:
 
 ```bash
 cd /srv/certi_nt/app
-docker compose --env-file .env -f docker-compose.alpha.yml up -d --no-deps backend frontend
+docker compose --env-file .env -f docker-compose.alpha.yml up -d --no-deps --no-build --pull never backend frontend
 docker compose --env-file .env -f docker-compose.alpha.yml ps
 ```
 
 Si usano le immagini già costruite, senza ricreare PostgreSQL o altri servizi.
-Completare i controlli seguenti, primo ciclo DDT ed export; non chiudere PDF
-reali per fare smoke test. Non usare `docker compose down -v`.
+Completare i controlli seguenti, pianificazione DDT ed export; non forzare
+né attendere la lettura delle 18 e non chiudere PDF reali per fare smoke test.
+Non usare `docker compose down -v`.
 
 ## Controlli dopo aggiornamento
 
@@ -2633,8 +2737,9 @@ Il controllo PostgreSQL deve corrispondere al valore conservato nel `.env`:
 - con `POSTGRES_BIND_HOST=127.0.0.1` deve comparire `127.0.0.1:5432`;
 - con `POSTGRES_BIND_HOST=10.10.1.10` deve comparire `10.10.1.10:5432`;
 - se `docker port` non restituisce il mapping previsto, il deploy non è concluso;
-- non correggere il compose direttamente sul server: correggere configurazione tracciata o
-  `.env`, poi ricreare il servizio.
+- se il mapping è cambiato, fermarsi e riferire. Non correggere il Compose
+  sul server né ricreare PostgreSQL. Un intervento di configurazione richiede
+  nuova verifica e autorizzazione distinta.
 
 Quando la vista eSolver è attiva, controllare inoltre che il ruolo read-only esista ancora e
 che la vista sia presente:
@@ -2661,9 +2766,9 @@ Controllare che i file installati corrispondano all'archivio. Le differenze di U
 
 ```bash
 set -e
-TAG=v0.1.0-beta.1-deploy
+: "${TAG:?Indicare il tag verificato della manutenzione corrente}"
 ARCHIVE=alpha-produzione-${TAG}.tar
-EXPECTED_SOURCE_COMMIT=HASH_COMPLETO_COMMIT_APP
+: "${EXPECTED_SOURCE_COMMIT:?Indicare il commit app verificato}"
 
 cd /srv/certi_nt/app
 test "$(tr -d '\r\n' < SOURCE_COMMIT)" = "$EXPECTED_SOURCE_COMMIT"
@@ -2743,33 +2848,22 @@ Da browser:
 
 ## Rollback codice
 
-**Pacchetto cumulativo 09/10:** non usare il blocco generico sotto per riaprire
-automaticamente. Il vecchio codice ignora archivio DDT/base A50mm e perde i
+**Lezione del pacchetto cumulativo 09/10:** non riaprire automaticamente.
+Il codice anteriore a quel pacchetto ignora archivio DDT/base A50mm e perde i
 controlli sulla provenienza Word. Il solo rollback codice non annulla nuove
 associazioni/file. Tenere writer/riuso fermi, salvare lo stato del fallimento
 e concordare compatibilità DB/storage prima della ripresa.
 
-Usare se il nuovo codice non parte o rompe l'app, ma il database non e stato modificato.
-
-Sul server:
-
-```bash
-set -e
-BACKUP=app_before_v0.1.0-beta.1-deploy_YYYYMMDD_HHMMSS.tgz
-TS=$(date +%Y%m%d_%H%M%S)
-
-cd /srv/certi_nt
-docker compose --env-file app/.env -f app/docker-compose.alpha.yml stop backend frontend
-
-mv app "app_failed_${TS}"
-tar -xzf "backup/$BACKUP" -C .
-
-cd app
-docker compose --env-file .env -f docker-compose.alpha.yml up -d --build
-docker compose --env-file .env -f docker-compose.alpha.yml ps
-```
-
-Il rollback codice non tocca `/srv/certi_nt/data`.
+Se il codice non parte o introduce una regressione, comunicare l'incidente.
+Con il via al ripiego, verificare inattività e fermare i soli servizi
+applicativi. Conservare stato e prove dell'errore. Verificare che pacchetto
+e immagini **della versione attiva prima di questa manutenzione** siano
+compatibili con schema, lavori pendenti, ritiri PDF e dati aggiornati.
+In caso di dubbio non procedere. Ripristinare solo il codice verificato e le
+relative immagini senza build implicite, senza rinominare la directory app,
+sovrascrivere `.env` o toccare `/srv/certi_nt/data`. Ripetere le verifiche di
+[riapertura](#riapertura-separata-solo-dopo-tutte-le-verifiche), inclusi export
+e link ai PDF ritirati. Annotare quale versione è rimasta in servizio.
 
 ## Rollback database
 
@@ -2778,32 +2872,16 @@ successivo: NON ripristinarlo senza nuova decisione esplicita, backup dello stat
 attuale e piano concordato. Dopo recupero Word trattare DB e storage insieme;
 nessuna cancellazione automatica di file o associazioni.
 
-Da usare solo se abbiamo cambiato struttura dati o se il database e stato alterato in modo sbagliato.
-
-Regola pratica:
-
-- prima si ferma l'app;
-- si conserva una copia dello stato rotto;
-- si ripristina il dump SQL fatto prima dell'aggiornamento;
-- si riavvia l'app con il codice coerente con quel database.
-
-Esempio operativo da adattare con attenzione:
-
-```bash
-cd /srv/certi_nt/app
-docker compose --env-file .env -f docker-compose.alpha.yml stop backend frontend
-
-docker compose --env-file .env -f docker-compose.alpha.yml exec -T postgres \
-  sh -lc 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
-
-docker compose --env-file .env -f docker-compose.alpha.yml exec -T postgres \
-  sh -lc 'psql -U "$POSTGRES_USER" "$POSTGRES_DB"' \
-  < /srv/certi_nt/backup/db_before_alpha_YYYYMMDD_HHMMSS.sql
-
-docker compose --env-file .env -f docker-compose.alpha.yml up -d backend frontend
-```
-
-Questo punto va fatto solo quando necessario e con backup verificato.
+Una migrazione additiva compatibile non richiede da sola un ripristino.
+Se i dati sono danneggiati, mantenere fermi gli scrittori con manutenzione
+autorizzata. Salvare anche lo stato del guasto. Provare dump e storage della
+stessa finestra **su un ambiente isolato**, mai ricreando il database in uso.
+Confrontare righe, sequenze, documenti, job, ritiri e permessi della vista;
+identificare le modifiche successive e le conseguenze per Qualità ed eSolver.
+Preferire una correzione mirata se preserva le nuove attività. Sottoporre
+il piano con differenze, rischi e via di ritorno a un OK esplicito distinto.
+Nessun ripristino né riavvio automatico; riaprire solo dopo verifica della
+coerenza fra codice, database, storage ed export.
 
 ## Caso colonne nuove nel DB
 
@@ -2977,15 +3055,17 @@ Preservare colonna e dati nel rollback del solo codice. Piano e test:
 `docs/tasks/gemba_upload_time_filter.md`. Questo aggiornamento del Markdown
 non autorizza il deploy, che resta da eseguire soltanto su richiesta.
 
-Oggi l'alpha non ha ancora una gestione migrazioni completa tipo Alembic.
+### Nuove modifiche dello schema in Beta
 
-Quindi, se una nuova versione introduce colonne o tabelle:
+Non presumere che il bootstrap aggiorni automaticamente le tabelle esistenti.
+Se una nuova versione introduce colonne, indici o tabelle:
 
 1. va capito prima quali modifiche DB servono;
 2. va fatto dump DB;
 3. va preparata una piccola migrazione SQL o una procedura controllata;
-4. va testato che il backend parta con il DB esistente;
-5. solo dopo si fa aggiornamento server.
+4. su un ripristino isolato verificare avvio, ripetibilità, vincoli, indici,
+   sequenze e conservazione dei dati;
+5. solo dopo verifica e autorizzazione si aggiorna il server.
 
 Il rischio e questo: il codice nuovo parte aspettandosi una colonna che nel DB server non esiste ancora.
 
@@ -3013,9 +3093,10 @@ Non fare:
 - pulire database o documenti senza decisione esplicita;
 - aggiornare mentre un caricamento AI lungo e in corso.
 
-## Aggiornamento pulito completo
+## Aggiornamento pulito completo (storico Alpha, escluso da Beta)
 
-Da usare solo quando deciso esplicitamente.
+Questa ipotesi riguardava un ambiente di prova. Non applicarla alla Beta
+operativa. Anche in un ambiente di prova serve una decisione esplicita.
 
 In quel caso si puo:
 

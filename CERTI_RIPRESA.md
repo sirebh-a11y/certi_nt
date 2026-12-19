@@ -1,11 +1,12 @@
 # CERTI — riprendere il lavoro con Silvano
 
-**Prima lettura per Codex.** Non serve la vecchia chat. Questa è la consegna del
-18/12/2026, non un permesso di intervenire. Per lo stato successivo fanno fede
-Git, l'ultimo verbale e, per l'installato, la verifica sul server autorizzata.
+**Prima lettura per Codex.** Non serve la vecchia chat. Questa consegna non è
+un permesso di intervenire. Per lo stato fanno fede Git, l'ultimo verbale e,
+per l'installato, la verifica sul server autorizzata.
 Leggere [AGENTS.md](AGENTS.md). Poi scegliere il percorso:
 
 - [Primo avvio su WSubuntu](docs/development/wsubuntu.md) — sviluppo locale, separato da ALLIA.
+- [Registro Beta](docs/deploy/registro_beta.md) — ultimo rilascio, verbali condivisi e decisioni da non ripetere.
 - [Collegamento e deploy Beta](docs/deploy/beta_da_ubuntu.md) — accesso distinto, **produzione reale**.
 - Per un problema applicativo, partire dalla sezione pertinente sotto e leggere codice e test attuali. I piani storici, specie quelli con alternative non accettate, non sono il comportamento da implementare.
 
@@ -44,6 +45,10 @@ Non applicare a uno le regole dell'altro.
 - [Revisioni DDT](backend/app/modules/quarta_taglio/ddt_revisions.py): una variazione riconosciuta può ritirare il PDF dal prelievo, conservando l'originale e avvisando Qualità. Non scambiare disponibilità per invio al cliente; non promettere protezione prima della rilevazione o per copie già scaricate. Il [recupero 2866](docs/deploy/beta_ddt_revisions_2866.md) è già avvenuto, non ripeterlo.
 
 ## A fine lavoro
+
+**A ogni deploy, da entrambi i PC:** seguire la [chiusura del registro Beta](docs/deploy/registro_beta.md#chiusura-obbligatoria-di-ogni-deploy).
+Il verbale va nel repository app, con commit/push autorizzati separatamente.
+Dire se è già su Git o soltanto sul PC che ha eseguito il lavoro.
 
 Lasciare evidenze riprendibili: richiesta, decisione, commit app, eventuale tag deploy,
 prove e limiti, impatto sui dati, rollback e prossima azione autorizzabile. Non

@@ -1,9 +1,13 @@
-# Beta — DDT modificati e caso 2866 (da autorizzare)
+# Beta — DDT modificati e caso 2866 (recupero concluso)
 
-Beta è in uso operativo. Nessun intervento è stato eseguito con questa procedura.
+**Eseguito il 22/11/2026 in [Beta 1.1](beta11_deploy_20261122.md). Non ripetere.**
+Il vecchio PDF è stato ritirato dal prelievo, non cancellato. Le due bozze
+sono state aggiornate; il recupero non ha emesso nuovi PDF. Il DDT 2575 è
+rimasto invariato. Le verifiche, i comandi e le condizioni sotto descrivono
+la preparazione storica, non attività ancora da autorizzare o l'attuale stato dei dati.
 Restano validi spazio, backup database **e storage**, verifica di ripristino isolato, utenti/attività in corso e manutenzione del [runbook principale](alpha_soft_update_server.md).
 
-## Prima dell’attivazione
+## Prima dell’attivazione (storico)
 
 1. Il destinatario concordato per gli avvisi di ritiro PDF è **`certi@forgialluminio.it`**. Verificare la configurazione SMTP con IT. Nessun invio automatico al cliente o in copia. Concordare con Amministrazione di **non spedire il vecchio PDF del 2866**; la vista di eSolver non attesta l'avvenuta consegna del PDF.
 2. Distribuire codice e frontend insieme. Il bootstrap aggiunge le tabelle `quarta_taglio_ddt_shipment_changes` e `quarta_taglio_ddt_word_repairs`; verificarle prima di attivare il worker. Nessuna rinumerazione globale, né importazione del DB di sviluppo. Verificare che non ci siano due scheduler concorrenti di versioni diverse.

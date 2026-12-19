@@ -7,13 +7,14 @@ tre autorizzazioni diverse. Questa guida **non** autorizza nessuna operazione.
 
 ## Prima di intervenire: qual è la versione?
 
-Al 18/12/2026, ultimo rilascio documentato: **Beta 1.8 del 17/12**.
-Confrontati i riferimenti Git dei due repository, non una nuova lettura server.
+Aprire il [registro condiviso Windows/Ubuntu](registro_beta.md) e l'ultimo
+verbale. I dati della 1.8 sotto servono per riprodurre quel pacchetto in
+locale, non come valori predefiniti per i prossimi rilasci.
 La versione visibile **0.1.0.beta.1** non è il numero progressivo del pacchetto.
 Il riferimento sul server è `/srv/certi_nt/app/SOURCE_COMMIT`, da confrontare
 con il tag di distribuzione, i file installati, le immagini e il bundle in uso.
 
-| Riferimento | Ultima consegna documentata |
+| Riferimento | [Beta 1.8 del 17/12/2026](beta18_deploy_20261217.md) |
 | --- | --- |
 | App, `sirebh-a11y/certi_nt` | `d78294504d6fce4ba37bdf0252529063de02738f` |
 | Distribuzione, `sirebh-a11y/certi_nt_deploy` | `v0.1.0-beta.1.8-deploy` → commit `68997b8cf13af31b8631f8dc24c1c4dac48eae21` |
@@ -22,13 +23,9 @@ con il tag di distribuzione, i file installati, le immagini e il bundle in uso.
 | Ripiego **di quel rilascio** | Beta 1.7 `199c47c0434e443aab4df6b451d1150b1c2fc10e`, backend `app-backend:beta17-candidate-20261215_210938` e frontend `app-frontend:beta13-candidate-20261125_195257` |
 
 Non usare il ripiego della 1.8 per il rilascio successivo: rilevare e conservare
-il **suo** stato di partenza. I verbali 1–1.8 e parte delle note del manuale
-erano locali su Windows alla consegna: un clone può non averli. In sintesi:
-
-- Beta 1: schema Nome PDF, attese esterne, lavorazioni/Word e passaggio operativo. 1.1: attivate revisioni DDT e avvisi Qualità; [recupero 2866](beta_ddt_revisions_2866.md) **già eseguito**, non ripetere.
-- 1.2: tempi KPI anche per righe idonee in attesa. 1.3: [DDT alle 18](../tasks/ddt_daily_schedule_20261125.md), filtro requisiti e impaginazione Word. 1.4–1.7: virgole, Bozen, filtri Excel, misure numeriche.
-- 1.8: chimica 6111A LST 02-A, Impol e gestione degli errori di lettura. Nessuna migrazione o bonifica storica. [Recupero Impol 87](impol_run87_preflight.md) **non eseguito**: richiedere nuova verifica e autorizzazione distinta. Per le firme resta il limite noto se l'OCR non individua il riquadro.
-- Ultima verifica del 17/12: 50 tabelle ripristinate in isolamento, 6.002 file, 301 righe export eSolver, 6,51 GB liberi su root e 48,67 GB su disco dati. Sono **dati storici**, non soglie né spazio oggi disponibile. Rimisurare sempre.
+il **suo** stato di partenza. Prima di procedere controllare le
+[decisioni sui recuperi 2866 e Impol](registro_beta.md#decisioni-da-non-perdere).
+Spazio, conteggi e immagini vanno rilevati di nuovo.
 
 ## Accessi da predisporre una sola volta
 
@@ -66,7 +63,11 @@ curl --noproxy '*' -fsS --connect-timeout 5 http://certi-test.forgialluminio.it/
    usare su WSubuntu l'identità CERTI già autorizzata su Windows, se resa
    disponibile da Silvano con la procedura aziendale consentita. Non serve
    aggiungere una seconda chiave sul server per usare la stessa identità.
-   L'accesso da Ubuntu resta da collaudare. Se la chiave manca, fermarsi:
+   **Collaudo già riuscito il 19/12/2026 alle 13:01**, secondo il resoconto
+   di WSubuntu: identità e host verificati, accesso in lettura a Beta 1.8.
+   Non ripetere il primo accesso né riconfigurare le chiavi per aggiornare
+   Git o lavorare in locale. Non prova l'accesso in scrittura a GitHub né
+   il funzionamento delle integrazioni esterne. Se la chiave manca, fermarsi:
    Codex non legge, copia o esporta chiavi private. Non usare il pacchetto di
    migrazione, il repository o la chat per trasferirle. Windows resta operativo.
 
@@ -80,7 +81,8 @@ curl --noproxy '*' -fsS --connect-timeout 5 http://certi-test.forgialluminio.it/
      inviare a Matteo/IT solo il suo `.pub`, mantenendo valido l'accesso Windows.
      Non intervenire sul server per autoabilitarsi né usare la chiave dello Spark.
 
-   Far confermare da IT l'impronta SHA-256 della **chiave host del server**
+   Su una nuova postazione o in caso di cambio di identità, far confermare
+   da IT l'impronta SHA-256 della **chiave host del server**
    per canale indipendente. Al primo accesso interattivo confrontarla prima
    di accettare. Se diversa o cambiata, fermarsi: niente bypass, rimozione
    automatica da `known_hosts` o fiducia basata sul solo IP. Tenere la chiave
@@ -128,7 +130,7 @@ Non trattare lo stato HTTP 200 come prova del funzionamento delle integrazioni.
 
 ## Pubblicazione: solo dopo «deploy Beta» e controlli superati
 
-Leggere il [manuale operativo completo](alpha_soft_update_server.md), in
+Leggere il [manuale operativo completo](alpha_soft_update_server.md#sequenza-per-ogni-deploy-beta), in
 particolare punto di ingresso, esclusione Lab, spazio, attività, confezionamento,
 backup e ripristino, riapertura, controlli e rollback. Applicare le cautele,
 **non** ripetere operazioni datate. Esempi PowerShell e percorsi Windows
@@ -176,7 +178,18 @@ Per istruzioni in conflitto con l'installato fermarsi e chiarire il caso.
 
 Se manca il messaggio finale o l'esito non è zero **stop**. Questo non prova
 la correttezza dell'app: testare il pacchetto effettivo, i casi toccati e i
-fallback. Scegliere un tag nuovo libero, mai spostare un tag. Come da manuale,
+fallback.
+
+**Per il solo collaudo di una release già pubblicata fermarsi qui.** Usare
+il commit app registrato nel pacchetto, non il `main` più recente. Nessun
+nuovo tag, push o contatto con Beta. L'hash storico identifica il TAR originale:
+un TAR rigenerato da un sottoalbero può avere date diverse nelle intestazioni.
+Per la simulazione confrontare gli alberi Git, non dichiarare verificato il TAR
+storico senza averlo confrontato. Per un trasferimento reale rimane obbligatorio
+lo stesso SHA-256 del medesimo archivio prima e dopo la copia.
+
+**Per una nuova distribuzione autorizzata**, scegliere un tag nuovo libero,
+mai spostare un tag. Come da manuale,
 generare il TAR dal solo `TAG:alpha-produzione`, verificare lista, percorsi,
 dimensione (stop sopra 50 MiB), SHA-256 e `SOURCE_COMMIT`. Solo con permesso,
 pubblicare commit/tag del repo deploy e verificarli su GitHub. Il trasferimento
@@ -217,8 +230,8 @@ nome nuovo e destinazione verificata, senza sovrascrivere. Confrontare
    `SOURCE_COMMIT`, porta PostgreSQL e permessi, funzionamento della parte
    cambiata senza produrre documenti reali, stato e prossima lettura DDT,
    spazio. Non forzare né aspettare le 18 per chiudere: distinguere la
-   pianificazione dal risultato del prossimo ciclo naturale. Registrare esito,
-   orari, hash, backup, rollback e limiti in un verbale senza segreti.
+   pianificazione dal risultato del prossimo ciclo naturale. Completare il
+   [verbale e la consegna tra PC](registro_beta.md#chiusura-obbligatoria-di-ogni-deploy).
 6. **Errore**: comunicare subito cosa è attivo/fermo e cosa è cambiato.
    Non proseguire dopo backup, restore o controlli falliti. Valutare il ritorno
    a codice e immagini precedenti compatibili con lo schema. Non sovrascrivere

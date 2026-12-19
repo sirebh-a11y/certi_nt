@@ -1,6 +1,13 @@
-# Beta 1 — audit cumulativo per il prossimo deploy
+# Beta 1 — audit cumulativo precedente al rilascio dell'11/11/2026
 
-11/11/2026. Solo preparazione e letture: nessun deploy, fermo, bootstrap,
+**Aggiornamento serale 11/11:** deploy esplicitamente autorizzato, Beta 1
+installata e riaperta. [Verbale operativo](beta1_deploy_20261111.md).
+Il testo di preparazione qui sotto è la fotografia precedente al rilascio,
+non un'indicazione di ripetere backup, migrazioni o recuperi già completati.
+
+## Situazione prima del via dell'11/11/2026
+
+Solo preparazione e letture: nessun deploy, fermo, bootstrap,
 backup, pulizia, chiamata AI o scrittura sui dati Alpha/eSolver.
 La modifica locale della versione è autorizzata; il deploy resta da autorizzare.
 
@@ -255,11 +262,12 @@ Il pacchetto locale è collaudato; non è una conferma di installazione serale.
   risultati/XML, PDF/PNG di fixture e verbale sono conservati. Nessuna pulizia
   di backup, immagini o servizi dell'utente e nessun intervento server.
 
-Prima del deploy: concludere il collaudo e il piano approvato di attesa senza scadenza,
+Sequenza di preparazione prevista, poi completata nel verbale serale:
+concludere il collaudo e il piano approvato di attesa senza scadenza,
 commit/push separato delle modifiche
 locali finali, rigenerare **interamente** il pacchetto da quel commit e confrontare
-gli alberi. Nuovo tag libero `v0.1.0-beta.1-deploy`; nessuna creazione/force/tag
-già effettuati. Le vecchie directory/archivi temporanei del repo deploy non
+gli alberi. Tag `v0.1.0-beta.1-deploy` ora pubblicato e immutabile; non ricrearlo.
+Le vecchie directory/archivi temporanei del repo deploy non
 sono sorgenti da copiare e non sono stati eliminati durante questo audit.
 
 Al via esplicito serale: nuovo controllo spazio/attività, manutenzione solo
