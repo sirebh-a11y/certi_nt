@@ -19,7 +19,7 @@ from app.modules.quarta_taglio import ddt_recovery as recovery
 from app.modules.quarta_taglio.ddt_snapshot import SnapshotError, _LOCK_ID, _LOCK_NAMESPACE
 from app.modules.quarta_taglio.models import (
     QuartaTaglioEsolverLink, QuartaTaglioRow, QuartaTaglioFinalCertificate,
-    QuartaTaglioDdtWorkItem, QuartaTaglioDdtSyncRun,
+    QuartaTaglioDdtWorkItem, QuartaTaglioDdtSyncRun, DdtWordRepair,
     QuartaTaglioCertificatePdfVersion, QuartaTaglioDdtDecision, QuartaTaglioDdtArchiveEvent,
 )
 from app.modules.quarta_taglio.pdf_schema import PDF_TABLES, missing_pdf_filename_columns
@@ -151,6 +151,17 @@ class RecoveryCommandTest(unittest.TestCase):
                 connect.assert_not_called()
 
 
+def drop_ddt_queue_tables(connection):
+    # Pre-queue schemas also predate Word repairs. Let SQLAlchemy order the drops by FK.
+    Base.metadata.drop_all(connection, tables=[
+        DdtWordRepair.__table__,
+        QuartaTaglioDdtArchiveEvent.__table__,
+        QuartaTaglioDdtDecision.__table__,
+        QuartaTaglioDdtSyncRun.__table__,
+        QuartaTaglioDdtWorkItem.__table__,
+    ], checkfirst=False)
+
+
 @unittest.skipUnless(os.environ.get("DDT_TEST_POSTGRES_URL"), "isolated PostgreSQL URL required")
 class RecoveryPostgresTest(unittest.TestCase):
     def setUp(self):
@@ -190,8 +201,7 @@ class RecoveryPostgresTest(unittest.TestCase):
             db.add(QuartaTaglioCertificatePdfVersion(certificate_id=certificate.id, version=1,
                     status="active", storage_key_pdf="old.pdf", pdf_file_name="old.pdf"))
         with self.engine.begin() as connection:
-            for model in (QuartaTaglioDdtArchiveEvent, QuartaTaglioDdtDecision, QuartaTaglioDdtSyncRun, QuartaTaglioDdtWorkItem):
-                model.__table__.drop(connection)
+            drop_ddt_queue_tables(connection)
             for table in PDF_TABLES:
                 connection.execute(text(f'ALTER TABLE "{self.schema}".{table} DROP COLUMN pdf_file_name'))
 
@@ -292,10 +302,8 @@ class RecoveryPostgresTest(unittest.TestCase):
 
     def test_first_install_ddl_is_transactional(self):
         # Reproduce Alpha before first deployment: all queue tables are absent.
-        from app.modules.quarta_taglio.models import QuartaTaglioDdtDecision
         with self.engine.begin() as connection:
-            for model in (QuartaTaglioDdtArchiveEvent, QuartaTaglioDdtDecision, QuartaTaglioDdtSyncRun, QuartaTaglioDdtWorkItem):
-                model.__table__.drop(connection)
+            drop_ddt_queue_tables(connection)
         approved = self.plan()
         original = recovery.import_legacy_cache
         def fail(db, **kwargs):
