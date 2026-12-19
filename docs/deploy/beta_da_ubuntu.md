@@ -58,15 +58,27 @@ ip route get 10.10.1.10
 curl --noproxy '*' -fsS --connect-timeout 5 http://certi-test.forgialluminio.it/api/health
 ```
 
-3. **SSH.** Account operativo documentato `admcerti01`, porta 22. Non è l'utente
-   applicativo e non è l'account dello Spark. Su Windows era usata una chiave
-   locale: il clone Git non la trasferisce. Verificare con Silvano se su Ubuntu
-   esiste già una chiave autorizzata. Altrimenti, dopo l'OK, far creare su
-   WSubuntu una chiave Ed25519 dedicata con passphrase, percorso nuovo ad es.
-   `~/.ssh/certi_beta_wsubuntu_ed25519`. Non sovrascrivere file preesistenti.
-   Inviare a Matteo/IT **solo il .pub** per l'abilitazione, mantenendo valido
-   l'accesso Windows. Non copiare la chiave privata Windows né utilizzare quella
-   dello Spark. Non intervenire sul server per autoabilitarsi.
+3. **SSH.** Account operativo `admcerti01`, porta 22. Non è l'utente
+   applicativo né l'account dello Spark. Avere la VPN o il clone Git non
+   significa poter già accedere in SSH.
+
+   **Scelta del 19/12/2026 per le due postazioni personali di Silvano:**
+   usare su WSubuntu l'identità CERTI già autorizzata su Windows, se resa
+   disponibile da Silvano con la procedura aziendale consentita. Non serve
+   aggiungere una seconda chiave sul server per usare la stessa identità.
+   L'accesso da Ubuntu resta da collaudare. Se la chiave manca, fermarsi:
+   Codex non legge, copia o esporta chiavi private. Non usare il pacchetto di
+   migrazione, il repository o la chat per trasferirle. Windows resta operativo.
+
+   - Identità Windows: `certi_nt_admcerti01_ed25519`. Confrontare l'impronta
+     della **pubblica** corrispondente con quella nota su Windows. Su Ubuntu,
+     se presente, usare `ssh-keygen -l -E sha256 -f ~/.ssh/certi_nt_admcerti01_ed25519.pub`.
+     Il file pubblico da solo non consente il login.
+   - Identità distinta generata su WSubuntu: `certi_beta_wsubuntu_ed25519`.
+     Conservarla senza sovrascriverla. Non è stata abilitata in Beta e la
+     sua passphrase non sblocca l'identità Windows. Per abilitarla in futuro,
+     inviare a Matteo/IT solo il suo `.pub`, mantenendo valido l'accesso Windows.
+     Non intervenire sul server per autoabilitarsi né usare la chiave dello Spark.
 
    Far confermare da IT l'impronta SHA-256 della **chiave host del server**
    per canale indipendente. Al primo accesso interattivo confrontarla prima
@@ -74,23 +86,26 @@ curl --noproxy '*' -fsS --connect-timeout 5 http://certi-test.forgialluminio.it/
    automatica da `known_hosts` o fiducia basata sul solo IP. Tenere la chiave
    privata fuori da Git con permessi 600, directory 700, agente locale se serve.
 
-   Dopo approvazione, esempio da integrare senza sovrascrivere il file personale
-   `~/.ssh/config`, adattando il percorso alla chiave effettiva:
+   Dopo approvazione, esempio per l'identità Windows già predisposta su Ubuntu.
+   Controllare prima se esiste l'alias; non duplicarlo né sovrascrivere il file
+   personale `~/.ssh/config`. Adattare il percorso all'identità verificata:
 
 ```sshconfig
 Host certi-beta
     HostName certi-test.forgialluminio.it
     User admcerti01
     Port 22
-    IdentityFile ~/.ssh/certi_beta_wsubuntu_ed25519
+    IdentityFile ~/.ssh/certi_nt_admcerti01_ed25519
     IdentitiesOnly yes
     ForwardAgent no
     ClearAllForwardings yes
     StrictHostKeyChecking ask
 ```
 
-   Controllare la configurazione risolta con `ssh -G certi-beta` senza
-   pubblicarla. L'alias è locale al PC. Se manca VPN, risoluzione, chiave
+   Controllare con `ssh -G certi-beta` host, utente, porta, identità effettive
+   e assenza di inoltri. Se compaiono altre chiavi, anche da regole generali,
+   fermarsi e chiarire la configurazione. Il controllo è locale e non prova
+   il login. L'alias è locale al PC. Se manca VPN, risoluzione, chiave
    server verificata o autorizzazione, riferire **quale** manca. Nessuna
    password, token o chiave privata in chat, riga di comando, archivio o log.
 
